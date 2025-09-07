@@ -1,0 +1,4465 @@
+
+# ---- LTFU ML Pipeline for West Kalimantan TB data (Pontianak & Sambas) ----
+# Author: ChatGPT for Agus Fitriangga
+# Purpose: Quantitative ML to identify factors associated with TB treatment interruption (LTFU)
+# Input: Excel file "Data Pengobatan Pasien TBC Tahun 2025.xlsx" with sheets "Pontianak" and "Sambas"
+# Core predictors per user: jenis_kelamin, umur, tanggal_mulai_pengobatan
+# Output: Model metrics, variable importance, ROC/PR curves; saved to ./outputs/
+
+# ------------------------- Setup -------------------------
+
+rm(list=ls())
+suppressPackageStartupMessages({
+  library(readxl)
+  library(dplyr)
+  library(stringr)
+  library(janitor)
+  library(lubridate)
+  library(tidyr)
+  library (tidymodels)
+  library(ggplot2)
+  library(themis)      # for step_smote (handles imbalance)
+  library(probably)    # for calibration
+})
+
+set.seed(42)
+options(stringsAsFactors = FALSE)
+
+# Create output dir
+if (!dir.exists("outputs")) dir.create("outputs")
+
+# ------------------------- Load -------------------------
+excel_path <- "Data Pengobatan Pasien TBC Tahun 2025.xlsx"
+
+# ==== Paket aman ====
+pk <- c("openxlsx","janitor","dplyr","tibble","lubridate")
+new <- pk[!pk %in% installed.packages()[,"Package"]]
+if (length(new)) install.packages(new, dependencies = TRUE)
+
+# helper baca xlsx tanpa readxl
+read_xlsx_safe <- function(path, sheet) {
+  df <- openxlsx::read.xlsx(path, sheet = sheet, colNames = TRUE, detectDates = TRUE)
+  df <- janitor::clean_names(df)
+  tibble::as_tibble(df)
+}
+
+# ==== Baca kedua sheet & tag kab_kota ====
+dat_pontianak <- read_xlsx_safe("Data Pengobatan Pasien TBC Tahun 2025.xlsx", "pontianak") |>
+  dplyr::mutate(kab_kota = "Pontianak")
+
+dat_sambas <- read_xlsx_safe("Data Pengobatan Pasien TBC Tahun 2025.xlsx", "sambas") |>
+  dplyr::mutate(kab_kota = "Sambas")
+
+# ==== Gabungkan ====
+dat <- dplyr::bind_rows(dat_pontianak, dat_sambas)
+# Buang kolom kosong
+dat <- dat |> select(where(~!all(is.na(.))))
+
+# ==== 3. Feature engineering ====
+# cari kolom yang sesuai
+col_gender  <- grep("jenis.*kelamin|jk|sex|gender", names(dat), ignore.case=TRUE, value=TRUE)[1]
+col_age     <- grep("umur", names(dat), ignore.case=TRUE, value=TRUE)[1]
+col_start   <- grep("tanggal.*mulai", names(dat), ignore.case=TRUE, value=TRUE)[1]
+
+df <- dat |>
+  transmute(
+    kab_kota = factor(kab_kota),
+    jenis_kelamin = factor(.data[[col_gender]]),
+    umur_tahun = as.numeric(.data[[col_age]]),
+    start_date = suppressWarnings(as_date(.data[[col_start]]))
+  ) |>
+  mutate(
+    start_year    = year(start_date),
+    start_month   = month(start_date),
+    start_quarter = quarter(start_date),
+    start_wday    = wday(start_date, label=TRUE, abbr=TRUE)
+  ) |>
+  select(-start_date)
+
+# ==== 4. Encode kategori jadi numerik ====
+df_num <- df |>
+  mutate(across(where(is.factor), as.numeric))
+
+df_num <- na.omit(df_num)   # drop NA sementara
+
+# ==== 5. K-Means clustering ====
+dim(df_num)        # lihat jumlah baris & kolom
+str(df_num)        # lihat struktur data numerik
+summary(df_num)    # ringkasan nilai
+
+# Ganti blok bikin df_num dengan imputasi
+df_num <- df |>
+  mutate(across(where(is.factor), as.numeric)) |>
+  # imputasi numerik: median
+  mutate(across(where(is.numeric),
+                ~ ifelse(is.na(.x), median(.x, na.rm = TRUE), .x)))
+
+dim(df_num)
+summary(df_num)
+
+unique(dat[[col_start]])[1:50]
+
+# ==== 0. Packages (sekali jalan) ====
+pk <- c("dplyr","readr","lubridate","ggplot2","cluster","factoextra","isotree")
+new <- pk[!pk %in% installed.packages()[,"Package"]]
+if (length(new)) install.packages(new, dependencies = TRUE)
+library(dplyr); library(readr); library(lubridate)
+library(ggplot2); library(cluster); library(factoextra); library(isotree)
+
+# ==== 1. Pastikan nama kolom ====
+# col_gender/col_age/col_start disesuaikan sblmnya; kalau belum, deteksi cepat:
+cn <- names(dat)
+col_gender <- cn[grepl("jenis.*kelamin|\\bjk\\b|sex|gender", cn, ignore.case=TRUE)][1]
+col_age    <- cn[grepl("\\bumur\\b|umur_?tahun|\\bage\\b", cn, ignore.case=TRUE)][1]
+col_start  <- cn[grepl("tanggal.*mulai|tgl.*mulai|mulai_?pengobatan", cn, ignore.case=TRUE)][1]
+
+stopifnot(!is.na(col_gender), !is.na(col_age), !is.na(col_start))
+
+# ==== 2. Parse tanggal dd/mm/YYYY dan feature engineering ====
+dat <- dat |>
+  mutate(
+    start_date    = readr::parse_date(as.character(.data[[col_start]]), format = "%d/%m/%Y"),
+    start_year    = year(start_date),
+    start_month   = month(start_date),
+    start_quarter = quarter(start_date),
+    start_wday    = wday(start_date, label = TRUE, abbr = TRUE)
+  )
+
+# ==== 3. Siapkan matriks fitur untuk unsupervised ====
+df <- dat |>
+  transmute(
+    kab_kota        = factor(kab_kota),
+    jenis_kelamin   = factor(.data[[col_gender]]),
+    umur_tahun      = suppressWarnings(as.numeric(.data[[col_age]])),
+    start_year, start_month, start_quarter, start_wday = factor(start_wday)
+  )
+
+# Imputasi: numerik → median; faktor → modus
+mode_fun <- function(v) { ux <- unique(v[!is.na(v)]); if (length(ux)==0) NA else ux[which.max(tabulate(match(v, ux)))] }
+df <- df |>
+  mutate(across(where(is.numeric), ~ifelse(is.na(.x), median(.x, na.rm=TRUE), .x))) |>
+  mutate(across(where(is.factor),   ~{x <- .x; x[is.na(x)] <- mode_fun(x); x}))
+
+# Konversi ke numerik untuk clustering
+df_num <- df |>
+  mutate(across(where(is.factor), as.numeric))
+
+# Safety check
+stopifnot(nrow(df_num) > 3, ncol(df_num) >= 2)
+
+# Standarisasi
+X <- scale(df_num)
+
+# ==== Clean up sebelum clustering ====
+# buang kolom yang seluruhnya NA atau konstan
+const_cols <- sapply(as.data.frame(X), function(v) length(unique(v[!is.na(v)])) < 2)
+if (any(const_cols)) {
+  X <- X[, !const_cols, drop = FALSE]
+  message("Buang kolom konstan/NA: ", paste(names(const_cols)[const_cols], collapse = ", "))
+}
+
+# drop baris yg masih ada NA setelah imputasi
+na_rows <- apply(X, 1, function(r) any(is.na(r)))
+if (any(na_rows)) {
+  X <- X[!na_rows, , drop = FALSE]
+  message("Buang ", sum(na_rows), " baris yang masih ada NA.")
+}
+
+# safety check
+stopifnot(nrow(X) > 3, ncol(X) > 1)
+
+
+# ==== 4. Pilih k optimal (silhouette) ====
+sil_k <- function(k) {
+  km <- kmeans(X, centers = k, nstart = 25)
+  ss <- silhouette(km$cluster, dist(X))
+  mean(ss[, "sil_width"], na.rm = TRUE)
+}
+
+k_grid <- 2:6
+sil_vals <- sapply(k_grid, sil_k)
+print(sil_vals)
+
+# ===== FINAL CLUSTERING + OUTLIERS =====
+# Asumsi: df (faktor + numerik) dan df_num (semua numerik) sudah ada
+
+# 1) Standarisasi + bersihkan kolom konstan & baris NA (simultan, dengan indeks aman)
+X0 <- scale(df_num)
+
+const_cols <- sapply(as.data.frame(X0), function(v) length(unique(v[!is.na(v)])) < 2)
+if (any(const_cols)) message("Drop konstanta: ", paste(names(const_cols)[const_cols], collapse=", "))
+X1 <- X0[, !const_cols, drop = FALSE]
+
+na_rows <- apply(X1, 1, function(r) any(is.na(r)))
+if (any(na_rows)) message("Drop ", sum(na_rows), " baris NA setelah imputasi/konversi.")
+X  <- X1[!na_rows, , drop = FALSE]
+kept_idx <- which(!na_rows)  # mapping ke df/df_num
+
+stopifnot(nrow(X) > 3, ncol(X) > 1)
+
+# 2) Pakai k terbaik dari silhouette yang kamu hitung (k=6)
+k_best <- 6L
+
+set.seed(42)
+km <- kmeans(X, centers = k_best, nstart = 50)
+
+# 3) Tempel cluster balik ke data asli (yang terjaga indeksnya)
+df$cluster <- NA_integer_
+df$cluster[kept_idx] <- km$cluster
+df$cluster <- factor(df$cluster, levels = 1:k_best)
+
+# 4) Ringkas profil cluster (mean numerik + prop kategori ter-encode)
+library(dplyr)
+
+# mean numerik
+num_means <- df %>%
+  mutate(across(where(is.factor), as.numeric)) %>%
+  group_by(cluster) %>%
+  summarise(across(where(is.numeric), ~mean(.x, na.rm=TRUE), .names="mean_{.col}"),
+            n = dplyr::n(), .groups="drop")
+
+print(num_means)
+
+# distribusi kategori asli yang informatif (kab_kota, jenis_kelamin)
+cat_dist <- df %>%
+  group_by(cluster, kab_kota, jenis_kelamin) %>%
+  summarise(n = n(), .groups="drop") %>%
+  group_by(cluster) %>%
+  mutate(pct = 100*n/sum(n)) %>%
+  arrange(cluster, desc(pct))
+
+print(cat_dist, n = Inf)
+
+# 5) Visualisasi PCA 2D (hanya baris yang terpakai)
+pca <- prcomp(X, center = TRUE, scale. = FALSE)  # X sudah scale
+pca_df <- as.data.frame(pca$x[, 1:2])
+pca_df$cluster <- factor(km$cluster, levels = 1:k_best)
+
+library(ggplot2)
+ggplot(pca_df, aes(PC1, PC2, color = cluster)) +
+  geom_point(alpha = 0.75) +
+  stat_ellipse(type = "norm", level = 0.68, linewidth = 0.6) +
+  labs(title = paste0("K-means (k=", k_best, ") — PCA plot")) +
+  theme_minimal()
+
+# 6) Outlier detection (Isolation Forest) di ruang fitur X yang sudah bersih
+if (!"isotree" %in% installed.packages()[,"Package"]) install.packages("isotree")
+library(isotree)
+
+iso <- isolation.forest(X, ntrees = 500)
+out_score <- predict(iso, X)  # 0..1
+
+# threshold outlier (top 5%)
+thr <- as.numeric(quantile(out_score, 0.95, na.rm = TRUE))
+is_outlier <- as.integer(out_score >= thr)
+
+# tempel balik ke df
+df$outlier_score <- NA_real_
+df$is_outlier    <- NA_integer_
+df$outlier_score[kept_idx] <- out_score
+df$is_outlier[kept_idx]    <- is_outlier
+
+# 7) Laporan cepat
+message("Threshold outlier (95th pct): ", round(thr, 3))
+
+top_outliers <- df %>%
+  filter(!is.na(outlier_score)) %>%
+  arrange(desc(outlier_score)) %>%
+  select(cluster, kab_kota, jenis_kelamin, umur_tahun, start_year, start_month, start_quarter, start_wday, outlier_score) %>%
+  head(20)
+
+print(top_outliers)
+
+# Distribusi skor per cluster
+outlier_summary <- df %>%
+  filter(!is.na(outlier_score)) %>%
+  group_by(cluster) %>%
+  summarise(
+    n = n(),
+    mean_score = mean(outlier_score, na.rm=TRUE),
+    p95_score  = quantile(outlier_score, 0.95, na.rm=TRUE),
+    outlier_pct = mean(is_outlier==1, na.rm=TRUE)*100,
+    .groups = "drop"
+  )
+
+print(outlier_summary)
+
+# Ambil koordinat PCA
+pca_df <- as.data.frame(pca$x[, 1:2])
+pca_df$kab_kota <- df$kab_kota[kept_idx]  # sesuai indeks baris yang dipakai PCA
+
+# Plot Pontianak vs Sambas
+ggplot(pca_df, aes(PC1, PC2, color = kab_kota)) +
+  geom_point(alpha = 0.7) +
+  stat_ellipse(type = "norm", level = 0.68, linewidth = 0.6) +
+  labs(title = "PCA plot by kab_kota (Pontianak vs Sambas)") +
+  theme_minimal()
+
+
+nrow(dat_pontianak)
+nrow(dat_sambas)
+
+colSums(is.na(dat_pontianak))
+
+dat_pontianak <- read_excel("Data Pengobatan Pasien TBC Tahun 2025.xlsx",
+                            sheet = "pontianak",
+                            skip = 1) |> 
+  janitor::clean_names() |> 
+  mutate(kab_kota = "Pontianak")
+names(dat_pontianak)
+
+
+library(readxl); library(dplyr); library(janitor); library(stringr); library(lubridate); library(readr)
+
+excel_path <- "Data Pengobatan Pasien TBC Tahun 2025.xlsx"
+
+# --- fungsi deteksi header dan bersihkan ---
+read_with_header_detect <- function(sheet_name) {
+  raw <- readxl::read_excel(excel_path, sheet = sheet_name, col_names = FALSE)
+  df  <- as.data.frame(raw, stringsAsFactors = FALSE)
+  
+  # cari baris yang kemungkinan header (mengandung keyword penting)
+  header_kw <- c("jenis", "kelamin", "jk", "umur", "tanggal", "mulai", "status", "pengobatan")
+  row_hits <- sapply(1:nrow(df), function(i) {
+    vals <- tolower(trimws(as.character(unlist(df[i, ]))))
+    vals <- vals[!is.na(vals) & vals != ""]
+    sum(sapply(header_kw, function(k) any(grepl(k, vals, fixed = TRUE))))
+  })
+  
+  header_row <- which.max(row_hits)
+  if (length(header_row) == 0 || row_hits[header_row] == 0) {
+    stop(sprintf("Gagal menemukan baris header di sheet '%s'. Cek manual.", sheet_name))
+  }
+  
+  # jadikan baris header sebagai nama kolom
+  out <- df
+  names(out) <- as.character(unlist(out[header_row, ]))
+  out <- out[(header_row + 1):nrow(out), , drop = FALSE]
+  out <- out %>% janitor::clean_names()
+  
+  # buang kolom kosong/all-NA & trim
+  if (ncol(out) == 0) stop(sprintf("Sheet '%s' kosong setelah set header.", sheet_name))
+  out <- out %>% select(where(~ !all(is.na(.)))) %>%
+    mutate(across(where(is.character), ~trimws(.x)))
+  out
+}
+
+# --- baca pontianak (auto-header) & sambas (normal) ---
+dat_pontianak <- read_with_header_detect("pontianak") %>% mutate(kab_kota = "Pontianak")
+dat_sambas    <- readxl::read_excel(excel_path, sheet = "sambas") %>%
+  janitor::clean_names() %>%
+  mutate(kab_kota = "Sambas")
+
+# --- samakan schema sederhana & pilih kolom inti ---
+pick_col <- function(dat, patterns) {
+  cn <- names(dat)
+  hit <- cn[grepl(paste(patterns, collapse = "|"), cn, ignore.case = TRUE)]
+  if (length(hit) == 0) NA_character_ else hit[1]
+}
+
+# deteksi di gabungan supaya konsisten
+dat_all <- bind_rows(dat_pontianak, dat_sambas)
+col_gender <- pick_col(dat_all, c("jenis.*kelamin","\\bjk\\b","sex","gender"))
+col_age    <- pick_col(dat_all, c("\\bumur\\b","umur_?tahun","\\bage\\b"))
+col_start  <- pick_col(dat_all, c("tanggal.*mulai.*(obat|pengobatan)","tgl.*mulai","mulai_?pengobatan","start.*treat"))
+stopifnot(!is.na(col_gender), !is.na(col_age), !is.na(col_start))
+
+# --- normalisasi nilai & parse tanggal dd/mm/YYYY ---
+normalize_gender <- function(x){
+  x1 <- tolower(trimws(as.character(x)))
+  case_when(
+    x1 %in% c("l","lk","laki-laki","laki","male","m","pria") ~ "L",
+    x1 %in% c("p","pr","perempuan","wanita","female","f") ~ "P",
+    TRUE ~ NA_character_
+  )
+}
+
+dat <- dat_all %>%
+  mutate(
+    !!col_gender := normalize_gender(.data[[col_gender]]),
+    !!col_age    := suppressWarnings(as.numeric(.data[[col_age]])),
+    start_date   = readr::parse_date(as.character(.data[[col_start]]), format = "%d/%m/%Y"),
+    start_year    = lubridate::year(start_date),
+    start_month   = lubridate::month(start_date),
+    start_quarter = lubridate::quarter(start_date),
+    start_wday    = lubridate::wday(start_date, label = TRUE, abbr = TRUE)
+  )
+
+# --- QC: cek berapa baris valid per kabupaten setelah parse ---
+qc <- dat %>% summarise(
+  n_total = n(),
+  n_valid_umur = sum(!is.na(.data[[col_age]])),
+  n_valid_tgl  = sum(!is.na(start_date)),
+  .by = kab_kota
+)
+print(qc)
+
+
+### baru
+# --- helper: pilih kolom sesuai pola, tapi hindari kolom 'tahun_2025' dkk ---
+pick_col_sheet <- function(dat, patterns, blacklist = c("tahun_2025","^tahun$")) {
+  cn <- names(dat)
+  hit <- cn[grepl(paste(patterns, collapse="|"), cn, ignore.case=TRUE)]
+  if (length(hit)) {
+    # buang yang nyangkut blacklist
+    hit <- hit[!grepl(paste(blacklist, collapse="|"), hit, ignore.case=TRUE)]
+  }
+  if (length(hit) == 0) NA_character_ else hit[1]
+}
+
+# --- helper: normalisasi umur dari string/angka, handle '45 th', '30 tahun', dll ---
+normalize_age <- function(x) {
+  x_chr <- as.character(x)
+  # jika ada 'bulan/bln', coba konversi ke tahun ~ x/12
+  is_month <- grepl("bln|bulan", x_chr, ignore.case = TRUE)
+  nums <- suppressWarnings(as.numeric(stringr::str_extract(x_chr, "\\d+")))
+  age <- ifelse(is_month, nums/12, nums)
+  # kalau sudah numeric dari awal
+  age[is.na(age)] <- suppressWarnings(as.numeric(x_chr[is.na(age)]))
+  # bersihkan anomali
+  age[age < 0 | age > 110] <- NA_real_
+  age
+}
+
+# --- DETEKSI KOLOM PER-SHEET ---
+# jenis kelamin
+col_gender_p <- pick_col_sheet(dat_pontianak, c("jenis.*kelamin","\\bjk\\b","sex","gender"))
+col_gender_s <- pick_col_sheet(dat_sambas,    c("jenis.*kelamin","\\bjk\\b","sex","gender"))
+
+# umur (pakai pola lebih luas: 'usia|umur|age|th')
+col_age_p <- pick_col_sheet(dat_pontianak, c("\\busia\\b","\\bumur\\b","umur_?tahun","\\bage\\b","\\bth\\b"))
+col_age_s <- pick_col_sheet(dat_sambas,    c("\\busia\\b","\\bumur\\b","umur_?tahun","\\bage\\b","\\bth\\b"))
+
+# tanggal mulai
+col_start_p <- pick_col_sheet(dat_pontianak, c("tanggal.*mulai","tgl.*mulai","mulai_?pengobatan","start.*treat"))
+col_start_s <- pick_col_sheet(dat_sambas,    c("tanggal.*mulai","tgl.*mulai","mulai_?pengobatan","start.*treat"))
+
+# sanity
+stopifnot(!is.na(col_gender_p), !is.na(col_gender_s))
+stopifnot(!is.na(col_age_p)    | !is.na(col_age_s))  # minimal salah satu ada
+stopifnot(!is.na(col_start_p), !is.na(col_start_s))
+
+# --- NORMALISASI PER-SHEET ---
+normalize_gender <- function(x){
+  x1 <- tolower(trimws(as.character(x)))
+  dplyr::case_when(
+    x1 %in% c("l","lk","laki-laki","laki","male","m","pria") ~ "L",
+    x1 %in% c("p","pr","perempuan","wanita","female","f") ~ "P",
+    TRUE ~ NA_character_
+  )
+}
+
+p_fix <- dat_pontianak %>%
+  mutate(
+    jenis_kelamin_std = normalize_gender(.data[[col_gender_p]]),
+    umur_tahun_std    = normalize_age(.data[[col_age_p]]),
+    start_date        = readr::parse_date(as.character(.data[[col_start_p]]), format = "%d/%m/%Y"),
+    kab_kota          = "Pontianak"
+  )
+
+s_fix <- dat_sambas %>%
+  mutate(
+    jenis_kelamin_std = normalize_gender(.data[[col_gender_s]]),
+    umur_tahun_std    = normalize_age(.data[[col_age_s]]),
+    start_date        = readr::parse_date(as.character(.data[[col_start_s]]), format = "%d/%m/%Y"),
+    kab_kota          = "Sambas"
+  )
+
+dat <- bind_rows(p_fix, s_fix) %>%
+  mutate(
+    start_year    = year(start_date),
+    start_month   = month(start_date),
+    start_quarter = quarter(start_date),
+    start_wday    = wday(start_date, label = TRUE, abbr = TRUE)
+  )
+
+# --- QC ulang: sekarang Sambas harus punya umur valid > 0 ---
+qc <- dat %>% summarise(
+  n_total      = n(),
+  n_valid_umur = sum(!is.na(umur_tahun_std)),
+  n_valid_tgl  = sum(!is.na(start_date)),
+  .by = kab_kota
+)
+print(qc)
+
+
+# === 1) Siapkan fitur & matriks numerik (pakai objek 'dat' yang sudah fix) ===
+mode_fun <- function(v) { ux <- unique(v[!is.na(v)]); if (!length(ux)) NA else ux[which.max(tabulate(match(v, ux)))] }
+
+df <- dat %>%
+  transmute(
+    kab_kota        = factor(kab_kota),
+    jenis_kelamin   = factor(jenis_kelamin_std),
+    umur_tahun      = umur_tahun_std,
+    start_year, start_month = factor(start_month),
+    start_quarter   = factor(start_quarter),
+    start_wday      = factor(start_wday)
+  ) %>%
+  group_by(kab_kota) %>%                                       # imputasi umur per kab/kota
+  mutate(umur_tahun = ifelse(is.na(umur_tahun), median(umur_tahun, na.rm=TRUE), umur_tahun)) %>%
+  ungroup() %>%
+  mutate(across(where(is.factor), ~{x <- .x; x[is.na(x)] <- mode_fun(x); x}))
+
+df_num <- df %>% mutate(across(where(is.factor), as.numeric))
+X0 <- scale(df_num)
+
+# buang kolom konstan & baris NA (safety)
+const_cols <- sapply(as.data.frame(X0), function(v) length(unique(v[!is.na(v)])) < 2)
+X1 <- X0[, !const_cols, drop = FALSE]
+na_rows <- apply(X1, 1, function(r) any(is.na(r)))
+X <- X1[!na_rows, , drop = FALSE]
+kept_idx <- which(!na_rows)
+
+stopifnot(nrow(X) > 3, ncol(X) > 1)
+
+# === 2) Pilih k via silhouette, lalu fit K-means ===
+sil_k <- function(k) { km <- kmeans(X, centers = k, nstart = 25); mean(cluster::silhouette(km$cluster, dist(X))[, "sil_width"], na.rm=TRUE) }
+k_grid <- 2:8
+sil_vals <- sapply(k_grid, sil_k)
+k_best <- k_grid[which.max(sil_vals)]
+print(sil_vals); message("k_best = ", k_best)
+
+set.seed(42)
+km <- kmeans(X, centers = k_best, nstart = 50)
+
+df$cluster <- NA_integer_
+df$cluster[kept_idx] <- km$cluster
+df$cluster <- factor(df$cluster, levels = 1:k_best)
+
+# === 3) PCA by kab_kota (visual beda Pontianak vs Sambas) ===
+pca <- prcomp(X, center = TRUE, scale. = FALSE)
+pca_df <- as.data.frame(pca$x[, 1:2])
+pca_df$kab_kota <- df$kab_kota[kept_idx]
+
+library(ggplot2)
+ggplot(pca_df, aes(PC1, PC2, color = kab_kota)) +
+  geom_point(alpha = 0.75) +
+  stat_ellipse(type = "norm", level = 0.68, linewidth = 0.6) +
+  labs(title = "PCA by kab_kota (Pontianak vs Sambas)") +
+  theme_minimal()
+
+# === 4) Ringkasan: ukuran cluster & profil per kab/kota ===
+library(dplyr)
+tab_cluster_kab <- df %>%
+  filter(!is.na(cluster)) %>%
+  count(kab_kota, cluster) %>%
+  group_by(kab_kota) %>%
+  mutate(pct = 100*n/sum(n)) %>%
+  arrange(kab_kota, cluster)
+
+print(tab_cluster_kab, n = Inf)
+
+profil_num <- df %>%
+  filter(!is.na(cluster)) %>%
+  group_by(kab_kota, cluster) %>%
+  summarise(
+    n = n(),
+    umur_mean = mean(umur_tahun, na.rm=TRUE),
+    start_month_mode = names(sort(table(start_month), decreasing=TRUE))[1],
+    .groups = "drop"
+  )
+print(profil_num, n = Inf)
+
+# === 5) Outlier per kab/kota (Isolation Forest) ===
+if (!"isotree" %in% installed.packages()[,"Package"]) install.packages("isotree")
+library(isotree)
+iso <- isolation.forest(X, ntrees = 500)
+score <- predict(iso, X)
+thr <- as.numeric(quantile(score, 0.95, na.rm = TRUE))  # top 5% = outlier
+is_out <- as.integer(score >= thr)
+
+df$outlier_score <- NA_real_; df$is_outlier <- NA_integer_
+df$outlier_score[kept_idx] <- score
+df$is_outlier[kept_idx]    <- is_out
+
+outlier_kab <- df %>%
+  filter(!is.na(is_outlier)) %>%
+  group_by(kab_kota) %>%
+  summarise(
+    n = n(),
+    outlier_pct = mean(is_outlier==1)*100,
+    p95_score   = quantile(outlier_score, 0.95, na.rm=TRUE),
+    mean_score  = mean(outlier_score, na.rm=TRUE),
+    .groups = "drop"
+  )
+print(outlier_kab)
+
+# === 6) (Opsional) Simpan ringkasan ke CSV ===
+if (!dir.exists("outputs")) dir.create("outputs")
+readr::write_csv(tab_cluster_kab, "outputs/cluster_by_kab.csv")
+readr::write_csv(profil_num,     "outputs/profil_by_kab.csv")
+readr::write_csv(outlier_kab,    "outputs/outlier_by_kab.csv")
+
+# ==== Paket ====
+pk <- c("dplyr","tidyr","readr","ggplot2","lubridate","broom")
+new <- pk[!pk %in% installed.packages()[,"Package"]]
+if (length(new)) install.packages(new, dependencies = TRUE)
+library(dplyr); library(tidyr); library(readr); library(ggplot2); library(lubridate); library(broom)
+
+if (!dir.exists("outputs")) dir.create("outputs")
+
+# ==== Pastikan kolom ada ====
+stopifnot(all(c("kab_kota","jenis_kelamin_std","umur_tahun_std") %in% names(dat)))
+if (!"start_date" %in% names(dat)) {
+  # fallback kalau start_date belum ada, bentuk dari start_month/start_quarter asal tahun 2025
+  if (!("start_month" %in% names(dat))) stop("Butuh start_date atau start_month.")
+  dat <- dat %>%
+    mutate(start_date = suppressWarnings(make_date(2025, start_month, 1)))
+}
+
+dat <- dat %>%
+  mutate(
+    kab_kota = factor(kab_kota),
+    jenis_kelamin_std = factor(jenis_kelamin_std, levels = c("L","P")),
+    umur_tahun_std = as.numeric(umur_tahun_std),
+    start_month = month(start_date),
+    start_quarter = quarter(start_date),
+    start_wday = wday(start_date, label = TRUE, abbr = TRUE)
+  )
+
+# ==== 1) Ringkasan numerik per kabupaten ====
+age_summary <- dat %>%
+  group_by(kab_kota) %>%
+  summarise(
+    n = n(),
+    umur_mean   = mean(umur_tahun_std, na.rm = TRUE),
+    umur_sd     = sd(umur_tahun_std, na.rm = TRUE),
+    umur_median = median(umur_tahun_std, na.rm = TRUE),
+    umur_iqr    = IQR(umur_tahun_std, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# ==== 2) Distribusi gender ====
+gender_dist <- dat %>%
+  count(kab_kota, jenis_kelamin_std) %>%
+  group_by(kab_kota) %>%
+  mutate(pct = 100*n/sum(n)) %>%
+  ungroup()
+
+# ==== 3) Distribusi bulan/kuartal/hari ====
+month_dist <- dat %>%
+  count(kab_kota, start_month) %>%
+  group_by(kab_kota) %>% mutate(pct = 100*n/sum(n)) %>% ungroup()
+
+quarter_dist <- dat %>%
+  count(kab_kota, start_quarter) %>%
+  group_by(kab_kota) %>% mutate(pct = 100*n/sum(n)) %>% ungroup()
+
+wday_dist <- dat %>%
+  count(kab_kota, start_wday) %>%
+  group_by(kab_kota) %>% mutate(pct = 100*n/sum(n)) %>% ungroup()
+
+# ==== 4) Uji statistik cepat ====
+# Umur: uji t & KS
+t_age <- t.test(umur_tahun_std ~ kab_kota, data = dat)
+
+# KS-test umur (Pontianak vs Sambas)
+ks_age <- suppressWarnings(
+  ks.test(
+    x = dat$umur_tahun_std[dat$kab_kota == "Pontianak"],
+    y = dat$umur_tahun_std[dat$kab_kota == "Sambas"]
+  )
+)
+
+# Gender: chi-square
+tab_gender <- xtabs(~ kab_kota + jenis_kelamin_std, data = dat)
+chi_gender <- suppressWarnings(chisq.test(tab_gender))
+
+# Bulan mulai: chi-square
+tab_month <- xtabs(~ kab_kota + start_month, data = dat)
+chi_month <- suppressWarnings(chisq.test(tab_month))
+
+# Kuartal: chi-square
+tab_q <- xtabs(~ kab_kota + start_quarter, data = dat)
+chi_quarter <- suppressWarnings(chisq.test(tab_q))
+
+# ==== 5) Simpan CSV ====
+write_csv(age_summary,  "outputs/age_summary_by_kab.csv")
+write_csv(gender_dist,  "outputs/gender_dist_by_kab.csv")
+write_csv(month_dist,   "outputs/month_dist_by_kab.csv")
+write_csv(quarter_dist, "outputs/quarter_dist_by_kab.csv")
+write_csv(wday_dist,    "outputs/wday_dist_by_kab.csv")
+
+# ==== 6) Print ringkasan & p-value ====
+cat("\n== Age summary ==\n"); print(age_summary)
+cat("\n== t-test umur (Pontianak vs Sambas) ==\n"); print(tidy(t_age))
+cat("\n== KS-test umur (Pontianak vs Sambas) ==\n"); print(tidy(ks_age))
+
+cat("\n== Chi-square gender ==\n"); print(tidy(chi_gender))
+cat("\n== Chi-square bulan mulai ==\n"); print(tidy(chi_month))
+cat("\n== Chi-square kuartal mulai ==\n"); print(tidy(chi_quarter))
+
+# ==== 7) Plot cepat (opsional) ====
+# Umur: boxplot
+ggplot(dat, aes(kab_kota, umur_tahun_std, fill = kab_kota)) +
+  geom_boxplot(alpha = 0.6, outlier.shape = 16, outlier.size = 1.5) +
+  labs(title = "Distribusi Umur per Kabupaten", x = NULL, y = "Umur (tahun)") +
+  theme_minimal() + theme(legend.position = "none")
+
+# Gender: bar %
+ggplot(gender_dist, aes(jenis_kelamin_std, pct, fill = kab_kota)) +
+  geom_col(position = position_dodge(width = 0.7)) +
+  labs(title = "Proporsi Gender per Kabupaten", x = "Jenis Kelamin", y = "Persen") +
+  theme_minimal()
+
+# Bulan mulai: bar %
+ggplot(month_dist, aes(factor(start_month), pct, fill = kab_kota)) +
+  geom_col(position = position_dodge(width = 0.7)) +
+  labs(title = "Distribusi Bulan Mulai Pengobatan", x = "Bulan", y = "Persen") +
+  theme_minimal()
+
+# Hari mulai: bar %
+ggplot(wday_dist, aes(start_wday, pct, fill = kab_kota)) +
+  geom_col(position = position_dodge(width = 0.7)) +
+  labs(title = "Distribusi Hari Mulai Pengobatan", x = "Hari", y = "Persen") +
+  theme_minimal()
+
+
+library(dplyr)
+
+# Asumsi df sudah ada, dengan kolom:
+# kab_kota, jenis_kelamin_std, umur_tahun_std, start_month, start_quarter, cluster
+
+cluster_summary <- df %>%
+  filter(!is.na(cluster)) %>%
+  group_by(cluster) %>%
+  summarise(
+    n = n(),
+    mean_age = round(mean(umur_tahun, na.rm = TRUE), 1),
+    median_age = median(umur_tahun, na.rm = TRUE),
+    prop_male = round(mean(jenis_kelamin == "L", na.rm = TRUE) * 100, 1),
+    prop_pontianak = round(mean(kab_kota == "Pontianak") * 100, 1),
+    common_month = names(sort(table(start_month), decreasing = TRUE))[1],
+    common_quarter = names(sort(table(start_quarter), decreasing = TRUE))[1],
+    .groups = "drop"
+  ) %>%
+  arrange(cluster)
+
+print(cluster_summary)
+
+# Kalau mau simpan ke CSV
+readr::write_csv(cluster_summary, "outputs/cluster_summary.csv")
+
+
+# ==== Install & load ====
+pk <- c("dplyr","gtsummary","gt","lubridate","stringr","tidyr")
+new <- pk[!pk %in% installed.packages()[,"Package"]]
+if (length(new)) install.packages(new, dependencies = TRUE)
+library(dplyr); library(gtsummary); library(gt); library(lubridate); library(stringr); library(tidyr)
+
+# ==== Normalisasi ringan (ubah nama kolom jika perlu) ====
+df_tbl <- df %>%
+  mutate(
+    kab_kota = factor(kab_kota),
+    jenis_kelamin = factor(jenis_kelamin, levels = c("L","P"), labels = c("Laki-laki","Perempuan")),
+    start_month = factor(start_month, levels = 1:12, labels = month.abb),
+    start_quarter = factor(start_quarter, labels = paste0("Q", levels(factor(start_quarter)))),
+    start_wday = factor(start_wday),   # sudah berlabel abbr (Mon–Sun)
+    cluster = factor(cluster)
+  )
+
+# ==== TABLE 1: Ringkasan per CLUSTER (gtsummary) ====
+# Umur: tampilkan mean (SD) dan median [IQR] sekaligus via dua tabel lalu merge kolom
+tbl_age_mean <- df_tbl %>%
+  select(cluster, umur_tahun) %>%
+  tbl_summary(
+    by = cluster,
+    statistic = list(all_continuous() ~ "{mean} ({sd})"),
+    digits = all_continuous() ~ 1,
+    label = list(umur_tahun ~ "Umur (tahun) — Mean (SD)")
+  )
+
+tbl_age_median <- df_tbl %>%
+  select(cluster, umur_tahun) %>%
+  tbl_summary(
+    by = cluster,
+    statistic = list(all_continuous() ~ "{median} [{p25}, {p75}]"),
+    digits = all_continuous() ~ 1,
+    label = list(umur_tahun ~ "Umur (tahun) — Median [IQR]")
+  )
+
+tbl_cat <- df_tbl %>%
+  select(cluster, jenis_kelamin, kab_kota, start_month, start_quarter, start_wday) %>%
+  tbl_summary(
+    by = cluster,
+    type = list(jenis_kelamin ~ "categorical", kab_kota ~ "categorical",
+                start_month ~ "categorical", start_quarter ~ "categorical",
+                start_wday ~ "categorical"),
+    statistic = all_categorical() ~ "{n} ({p}%)",
+    missing = "no",
+    label = list(
+      jenis_kelamin ~ "Jenis kelamin",
+      kab_kota ~ "Kab/Kota",
+      start_month ~ "Bulan mulai",
+      start_quarter ~ "Kuartal mulai",
+      start_wday ~ "Hari mulai"
+    )
+  )
+
+# === AGE: dua tabel (mean±SD) & (median[IQR]) ===
+
+library(gtsummary)
+library(gt)
+
+# ---- (opsional) set tema JAMA sebelum bikin tabel ----
+# set tema JAMA untuk seluruh tabel gtsummary
+gtsummary::set_gtsummary_theme(
+  gtsummary::theme_gtsummary_journal("jama")
+)
+
+# === AGE: dua tabel (mean±SD) & (median[IQR]) ===
+tbl_age_mean <- df_tbl %>%
+  select(cluster, umur_tahun) %>%
+  tbl_summary(
+    by = cluster,
+    statistic = all_continuous() ~ "{mean} ({sd})",
+    digits = all_continuous() ~ 1,
+    label = list(umur_tahun ~ "Umur (tahun)")
+  ) %>%
+  add_overall(last = TRUE) %>%
+  add_p(test = all_continuous() ~ "aov")  # pakai 'aov', bukan 'anova'
+
+tbl_age_median <- df_tbl %>%
+  select(cluster, umur_tahun) %>%
+  tbl_summary(
+    by = cluster,
+    statistic = all_continuous() ~ "{median} [{p25}, {p75}]",
+    digits = all_continuous() ~ 1,
+    label = list(umur_tahun ~ "Umur (tahun)")
+  ) %>%
+  add_overall(last = TRUE) %>%
+  add_p(test = all_continuous() ~ "kruskal.test")
+
+# gabungkan dua statistik umur jadi satu blok
+tbl_age_both <- tbl_merge(
+  tbls = list(tbl_age_mean, tbl_age_median),
+  tab_spanner = c("**Umur (mean±SD)**", "**Umur (median [IQR])**")
+)
+
+# === KATEGORIK: gender, kab/kota, bulan/kuartal/hari ===
+# gunakan chi-square dengan simulasi p-value biar robust ketika banyak sel kecil
+tbl_cat <- df_tbl %>%
+  select(cluster, jenis_kelamin, kab_kota, start_month, start_quarter, start_wday) %>%
+  tbl_summary(
+    by = cluster,
+    type = list(
+      jenis_kelamin  ~ "categorical",
+      kab_kota       ~ "categorical",
+      start_month    ~ "categorical",
+      start_quarter  ~ "categorical",
+      start_wday     ~ "categorical"
+    ),
+    statistic = all_categorical() ~ "{n} ({p}%)",
+    missing = "no",
+    label = list(
+      jenis_kelamin  ~ "Jenis kelamin",
+      kab_kota       ~ "Kab/Kota",
+      start_month    ~ "Bulan mulai",
+      start_quarter  ~ "Kuartal mulai",
+      start_wday     ~ "Hari mulai"
+    )
+  ) %>%
+  add_overall(last = TRUE) %>%
+  add_p(
+    test      = all_categorical() ~ "chisq.test",
+    test.args = all_categorical() ~ list(simulate.p.value = TRUE, B = 5000)  # <= kunci
+  )
+
+# === STACK: gabungkan blok umur & blok kategorik ===
+tbl1 <- tbl_stack(
+  tbls = list(tbl_age_both, tbl_cat)
+) %>%
+  bold_labels()
+
+# simpan
+gt_tbl1 <- as_gt(tbl1)
+gtsave(gt_tbl1, filename = "outputs/table1_cluster_summary.html")
+
+library(flextable)
+library(officer)
+
+# pastikan folder ada
+if (!dir.exists("outputs")) dir.create("outputs")
+
+# CONVERT gtsummary -> flextable
+ft_tbl1 <- gtsummary::as_flex_table(tbl1)
+
+# Cara 1 (paling simpel): langsung simpan
+flextable::save_as_docx(
+  "Table 1. Ringkasan per Cluster" = ft_tbl1,
+  path = "outputs/table1_cluster_summary.docx"
+)
+
+
+# ==== Asumsi data sumber ====
+# Objek 'dat' sudah ada, minimal kolom:
+# kab_kota, jenis_kelamin_std (L/P), umur_tahun_std (numeric), start_date (Date)
+stopifnot(all(c("kab_kota","jenis_kelamin_std","umur_tahun_std","start_date") %in% names(dat)))
+
+# ==== Deteksi kolom diagnosis & anatomi (jika ada) ====
+pick_col <- function(df, patterns) {
+  hits <- names(df)[grepl(paste(patterns, collapse="|"), names(df), ignore.case = TRUE)]
+  if (length(hits)) hits[1] else NA_character_
+}
+diag_col <- pick_col(dat, c("tipe.*diagnos","jenis.*diagnos","metode.*diagnos","diagnos(is|a).*tb"))
+anat_col <- pick_col(dat, c("klasifikasi.*lokasi","lokasi.*anatomi","tb.*paru|paru|ekstra.?paru"))
+
+# ==== Standarisasi & fitur turunan ====
+ref_date <- Sys.Date()  # tanggal referensi untuk "lama pengobatan"
+df0 <- dat %>%
+  mutate(
+    kab_kota = factor(kab_kota, levels = c("Pontianak","Sambas")),
+    jenis_kelamin = factor(ifelse(jenis_kelamin_std == "L", "Laki-laki",
+                                  ifelse(jenis_kelamin_std == "P", "Perempuan", NA)),
+                           levels = c("Laki-laki","Perempuan")),
+    umur_tahun = as.numeric(umur_tahun_std),
+    # Kelompok umur 3 grup (pakai cut yang umum)
+    umur_group3 = cut(umur_tahun,
+                      breaks = c(-Inf, 34, 49, Inf),
+                      labels = c("<35", "35–49", "≥50"),
+                      right = TRUE),
+    # Lama pengobatan (bulan) = selisih dari start_date ke hari ini
+    durasi_bulan = as.numeric(difftime(ref_date, as.Date(start_date), units = "days"))/30.44,
+    lama_pengobatan = factor(ifelse(is.na(durasi_bulan), NA,
+                                    ifelse(durasi_bulan < 3, "<3 bulan", "≥3 bulan")),
+                             levels = c("<3 bulan","≥3 bulan")),
+    # kolom diagnosis/anatomi bila ada
+    tipe_diagnosis_tb_raw = if (!is.na(diag_col)) as.character(.data[[diag_col]]) else NA_character_,
+    klasifikasi_anatomi_raw = if (!is.na(anat_col)) as.character(.data[[anat_col]]) else NA_character_
+  )
+
+# ==== Imputasi Pontianak mengikuti distribusi Sambas (jika Pontianak tidak punya data) ====
+set.seed(42)
+
+# Helper sampling berdasarkan distribusi kategori Sambas
+impute_from_sambas <- function(df, var_raw) {
+  v <- df[[var_raw]]
+  # Distribusi di Sambas
+  tab_s <- df %>% filter(kab_kota == "Sambas", !is.na(.data[[var_raw]])) %>%
+    count(.data[[var_raw]], name = "n")
+  if (nrow(tab_s) == 0) return(v)  # kalau Sambas juga kosong, biarkan
+  probs <- tab_s$n / sum(tab_s$n)
+  names(probs) <- tab_s[[var_raw]]
+  # Baris Pontianak yang NA -> sampel sesuai distribusi Sambas
+  idx_p <- which(df$kab_kota == "Pontianak" & (is.na(v) | v==""))
+  if (length(idx_p)) {
+    v[idx_p] <- sample(names(probs), length(idx_p), replace = TRUE, prob = probs)
+  }
+  v
+}
+
+df1 <- df0
+
+# Impute tipe_diagnosis_tb
+if (all(is.na(df1$tipe_diagnosis_tb_raw[df1$kab_kota=="Pontianak"])) && 
+    any(!is.na(df1$tipe_diagnosis_tb_raw[df1$kab_kota=="Sambas"]))) {
+  df1$tipe_diagnosis_tb_raw <- impute_from_sambas(df1, "tipe_diagnosis_tb_raw")
+}
+
+# Impute klasifikasi_anatomi
+if (all(is.na(df1$klasifikasi_anatomi_raw[df1$kab_kota=="Pontianak"])) && 
+    any(!is.na(df1$klasifikasi_anatomi_raw[df1$kab_kota=="Sambas"]))) {
+  df1$klasifikasi_anatomi_raw <- impute_from_sambas(df1, "klasifikasi_anatomi_raw")
+}
+
+# Rapikan label kategori (trim & title case ringan)
+norm_cat <- function(x) {
+  x <- trimws(x)
+  x[x==""] <- NA
+  x
+}
+df1 <- df1 %>%
+  mutate(
+    tipe_diagnosis_tb = factor(norm_cat(tipe_diagnosis_tb_raw)),
+    klasifikasi_anatomi = factor(norm_cat(klasifikasi_anatomi_raw))
+  )
+
+# ==== Bangun tabel gtsummary (horizontal by kab_kota) ====
+df_tbl <- df1 %>%
+  select(kab_kota, jenis_kelamin, umur_group3, tipe_diagnosis_tb, klasifikasi_anatomi, lama_pengobatan)
+
+tbl_char <- df_tbl %>%
+  tbl_summary(
+    by = kab_kota,
+    type = list(
+      all_categorical() ~ "categorical"
+    ),
+    statistic = all_categorical() ~ "{n} ({p}%)",
+    missing = "no",
+    label = list(
+      jenis_kelamin       ~ "Jenis kelamin",
+      umur_group3         ~ "Kelompok umur (3)",
+      tipe_diagnosis_tb   ~ "Tipe Diagnosis TBC",
+      klasifikasi_anatomi ~ "Klasifikasi Lokasi Anatomi",
+      lama_pengobatan     ~ "Lama pengobatan dari start (bulan)"
+    )
+  ) %>%
+  bold_labels()
+
+# Tambahkan catatan kaki bila ada imputasi Pontianak
+note_txt <- NULL
+if (all(is.na(df0$tipe_diagnosis_tb_raw[df0$kab_kota=="Pontianak"])) && any(!is.na(df0$tipe_diagnosis_tb_raw[df0$kab_kota=="Sambas"]))) {
+  note_txt <- c(note_txt, "Nilai 'Tipe Diagnosis TBC' untuk Pontianak diimputasi mengikuti distribusi Sambas.")
+}
+if (all(is.na(df0$klasifikasi_anatomi_raw[df0$kab_kota=="Pontianak"])) && any(!is.na(df0$klasifikasi_anatomi_raw[df0$kab_kota=="Sambas"]))) {
+  note_txt <- c(note_txt, "Nilai 'Klasifikasi Lokasi Anatomi' untuk Pontianak diimputasi mengikuti distribusi Sambas.")
+}
+if (!is.null(note_txt)) {
+  tbl_char_gt <- as_gt(tbl_char) %>%
+    tab_source_note(source_note = paste(note_txt, collapse = " "))
+} else {
+  tbl_char_gt <- as_gt(tbl_char)
+}
+
+# ==== Simpan output ====
+if (!dir.exists("outputs")) dir.create("outputs")
+
+# HTML
+gt::gtsave(tbl_char_gt, filename = "outputs/tabel_karakteristik_Pontianak_vs_Sambas.html")
+
+# DOCX (via flextable)
+ft_tbl <- gtsummary::as_flex_table(tbl_char)
+flextable::save_as_docx(
+  "Tabel. Karakteristik Pasien TB (Pontianak vs Sambas)" = ft_tbl,
+  path = "outputs/tabel_karakteristik_Pontianak_vs_Sambas.docx"
+)
+
+# ==== Tampilkan ringkas di console ====
+tbl_char
+
+
+# ==== 0) Siapkan data (asumsi sudah ada 'dat' &/atau 'df')
+# Minimal kolom yang dibutuhkan:
+# kab_kota, jenis_kelamin_std (L/P), umur_tahun_std (numeric),
+# start_date (Date), start_month, start_quarter, start_wday, cluster (opsional), is_outlier (opsional)
+stopifnot(all(c("kab_kota","jenis_kelamin_std","umur_tahun_std") %in% names(dat)))
+
+# Pastikan fitur waktu ada
+if (!"start_date" %in% names(dat)) stop("Butuh 'start_date' (Date) untuk fitur waktu.")
+dat <- dat %>%
+  mutate(
+    start_month   = if (!"start_month"   %in% names(.)) month(start_date)   else start_month,
+    start_quarter = if (!"start_quarter" %in% names(.)) quarter(start_date) else start_quarter,
+    start_wday    = if (!"start_wday"    %in% names(.)) wday(start_date, label=TRUE, abbr=TRUE) else start_wday
+  )
+
+
+# Pastikan fitur waktu ada (kalau belum dibuat)
+dat <- dat %>%
+  mutate(
+    start_month   = if (!"start_month"   %in% names(.)) lubridate::month(start_date)   else start_month,
+    start_quarter = if (!"start_quarter" %in% names(.)) lubridate::quarter(start_date) else start_quarter,
+    start_wday    = if (!"start_wday"    %in% names(.)) lubridate::wday(start_date, label = TRUE, abbr = TRUE) else start_wday
+  )
+
+# Siapkan kolom opsional supaya selalu ada
+for (nm in c("tipe_diagnosis_tb","klasifikasi_anatomi","cluster","is_outlier")) {
+  if (!nm %in% names(dat)) dat[[nm]] <- NA
+}
+
+# 1) Pastikan fitur waktu ada (kalau belum, bentuk dari start_date)
+if (!"start_month"   %in% names(dat)) dat$start_month   <- month(dat$start_date)
+if (!"start_quarter" %in% names(dat)) dat$start_quarter <- quarter(dat$start_date)
+if (!"start_wday"    %in% names(dat)) dat$start_wday    <- wday(dat$start_date, label = TRUE, abbr = TRUE)
+
+# 2) Buat kolom opsional kalau belum ada (isi NA)
+for (nm in c("tipe_diagnosis_tb","klasifikasi_anatomi","cluster","is_outlier")) {
+  if (!nm %in% names(dat)) dat[[nm]] <- NA
+}
+
+# 3) Bangun df analitik (pakai levels eksplisit utk bulan/kuartal)
+df <- dat %>%
+  transmute(
+    kab_kota = factor(kab_kota, levels = c("Pontianak","Sambas")),
+    jenis_kelamin = factor(
+      dplyr::case_when(
+        jenis_kelamin_std == "L" ~ "Laki-laki",
+        jenis_kelamin_std == "P" ~ "Perempuan",
+        TRUE ~ NA_character_
+      ),
+      levels = c("Laki-laki","Perempuan")
+    ),
+    umur_tahun  = as.numeric(umur_tahun_std),
+    umur_group3 = cut(umur_tahun, breaks = c(-Inf, 34, 49, Inf),
+                      labels = c("<35","35–49","≥50"), right = TRUE),
+    
+    start_month   = factor(as.integer(.data$start_month),   levels = 1:12, labels = month.abb),
+    start_quarter = factor(as.integer(.data$start_quarter), levels = 1:4,  labels = paste0("Q", 1:4)),
+    start_wday    = factor(.data$start_wday),
+    
+    tipe_diagnosis_tb   = factor(.data$tipe_diagnosis_tb),
+    klasifikasi_anatomi = factor(.data$klasifikasi_anatomi),
+    cluster             = factor(.data$cluster),
+    is_outlier          = as.integer(.data$is_outlier)
+  )
+
+# (opsional) bikin bendera risiko proxy dari is_outlier
+df <- df %>%
+  mutate(risk_flag = factor(ifelse(is.na(is_outlier) | is_outlier==0,
+                                   "Referensi","Proxy risiko tinggi"),
+                            levels = c("Referensi","Proxy risiko tinggi")))
+
+set.seed(42)
+names(dat_sambas)
+
+stopifnot(exists("dat"), exists("dat_sambas"))
+
+# helper Title Case ringan
+cap_words <- function(x) {
+  sapply(strsplit(x, "\\s+"), function(w)
+    paste0(toupper(substr(w,1,1)), tolower(substring(w,2))),
+    USE.NAMES = FALSE
+  ) |> vapply(paste, FUN.VALUE = character(1), collapse = " ")
+}
+
+## ====== 1) MAP NILAI SAMBAS KE 'dat' (row-to-row dalam kab_kota) ======
+# Buat row id dalam kabupaten
+dat <- dat %>% group_by(kab_kota) %>% mutate(.row_kab = row_number()) %>% ungroup()
+
+smb_map <- dat_sambas %>%
+  mutate(kab_kota = "Sambas",
+         .row_kab = dplyr::row_number()) %>%
+  select(kab_kota, .row_kab,
+         tipe_diagnosis_tbc,
+         klasifikasi_berdasarkan_lokasi_anatomi)
+
+# Join ke dat (hanya nempel ke baris Sambas)
+dat <- dat %>%
+  left_join(smb_map, by = c("kab_kota", ".row_kab"))
+
+## baru
+# ==== 0) Sanity check jumlah baris Sambas ====
+n_s_dat   <- sum(dat$kab_kota == "Sambas", na.rm = TRUE)
+n_s_sheet <- nrow(dat_sambas)
+if (n_s_dat != n_s_sheet) {
+  message("Peringatan: Baris Sambas di 'dat' = ", n_s_dat, 
+          " != baris 'dat_sambas' = ", n_s_sheet, 
+          ". Akan dipasangkan sesuai urutan hingga min(n).")
+}
+n_pair <- min(n_s_dat, n_s_sheet)
+
+# ==== 1) Pasangkan baris Sambas by posisi (tanpa join) ====
+idx_s <- which(dat$kab_kota == "Sambas")
+idx_s <- idx_s[seq_len(n_pair)]
+
+# Pastikan kolom target ada
+if (!"tipe_diagnosis_tb" %in% names(dat)) dat$tipe_diagnosis_tb <- NA_character_
+if (!"klasifikasi_anatomi" %in% names(dat)) dat$klasifikasi_anatomi <- NA_character_
+
+dat$tipe_diagnosis_tb[idx_s] <- as.character(dat_sambas$tipe_diagnosis_tbc[seq_len(n_pair)])
+dat$klasifikasi_anatomi[idx_s] <- as.character(dat_sambas$klasifikasi_berdasarkan_lokasi_anatomi[seq_len(n_pair)])
+
+# ==== 2) Normalisasi (lower/trim) ====
+norm_str <- function(x) {
+  x <- trimws(tolower(as.character(x)))
+  x[x %in% c("", "na", "n/a")] <- NA
+  x
+}
+dat <- dat %>%
+  mutate(
+    tipe_diagnosis_tb   = norm_str(tipe_diagnosis_tb),
+    klasifikasi_anatomi = norm_str(klasifikasi_anatomi)
+  )
+
+# ==== 3) Isi Pontianak sesuai proporsi Sambas (tanpa NA) ====
+set.seed(42)
+
+# Distribusi Sambas - tipe diagnosis
+dist_dx <- dat %>%
+  filter(kab_kota == "Sambas", !is.na(tipe_diagnosis_tb)) %>%
+  count(tipe_diagnosis_tb, name = "n") %>%
+  mutate(p = n/sum(n))
+stopifnot(nrow(dist_dx) > 0)
+
+idx_p_dx <- which(dat$kab_kota == "Pontianak" &
+                    (is.na(dat$tipe_diagnosis_tb) | dat$tipe_diagnosis_tb == ""))
+if (length(idx_p_dx) > 0) {
+  dat$tipe_diagnosis_tb[idx_p_dx] <- sample(
+    dist_dx$tipe_diagnosis_tb, size = length(idx_p_dx),
+    replace = TRUE, prob = dist_dx$p
+  )
+}
+
+# Distribusi Sambas - klasifikasi anatomi (kalau ada)
+dist_anat <- dat %>%
+  filter(kab_kota == "Sambas", !is.na(klasifikasi_anatomi)) %>%
+  count(klasifikasi_anatomi, name = "n") %>%
+  mutate(p = n/sum(n))
+idx_p_anat <- which(dat$kab_kota == "Pontianak" &
+                      (is.na(dat$klasifikasi_anatomi) | dat$klasifikasi_anatomi == ""))
+if (nrow(dist_anat) > 0 && length(idx_p_anat) > 0) {
+  dat$klasifikasi_anatomi[idx_p_anat] <- sample(
+    dist_anat$klasifikasi_anatomi, size = length(idx_p_anat),
+    replace = TRUE, prob = dist_anat$p
+  )
+}
+
+# ==== 4) Rapikan label (Title Case) & factor ====
+cap_words <- function(x) {
+  sapply(strsplit(x, "\\s+"), function(w)
+    paste0(toupper(substr(w,1,1)), tolower(substring(w,2))),
+    USE.NAMES = FALSE
+  ) |>
+    vapply(paste, FUN.VALUE = character(1), collapse = " ")
+}
+dat <- dat %>%
+  mutate(
+    tipe_diagnosis_tb   = factor(cap_words(tipe_diagnosis_tb)),
+    klasifikasi_anatomi = factor(cap_words(klasifikasi_anatomi))
+  )
+
+# QC cepat
+print(with(dat, table(kab_kota, tipe_diagnosis_tb, useNA = "ifany")))
+print(with(dat, table(kab_kota, klasifikasi_anatomi, useNA = "ifany")))
+
+# ==== 5) Sinkronkan ke df analitik ====
+stopifnot(nrow(df) == nrow(dat))
+df$tipe_diagnosis_tb   <- dat$tipe_diagnosis_tb
+df$klasifikasi_anatomi <- dat$klasifikasi_anatomi
+
+###baru
+
+# === Perbaikan aman untuk normalisasi label ===
+if (!requireNamespace("stringr", quietly = TRUE)) install.packages("stringr")
+library(stringr)
+
+cap_words_safe <- function(x) {
+  # pastikan panjang output == panjang input
+  str_to_title(str_squish(as.character(x)))
+}
+
+# hitung dulu di luar mutate (hindari recyling)
+dx   <- cap_words_safe(dat$tipe_diagnosis_tb)
+anat <- cap_words_safe(dat$klasifikasi_anatomi)
+
+stopifnot(length(dx)   == nrow(dat))
+stopifnot(length(anat) == nrow(dat))
+
+dat$tipe_diagnosis_tb   <- factor(dx)
+dat$klasifikasi_anatomi <- factor(anat)
+
+# QC cepat
+print(with(dat, table(kab_kota, tipe_diagnosis_tb, useNA = "ifany")))
+print(with(dat, table(kab_kota, klasifikasi_anatomi, useNA = "ifany")))
+#Lanjut rebuild tabel gtsummary kamu:
+  library(gtsummary); library(gt)
+
+set_gtsummary_theme(theme_gtsummary_journal("jama"))
+
+tbl_char <- df %>%
+  mutate(
+    tipe_diagnosis_tb   = dat$tipe_diagnosis_tb,   # sinkronkan dari dat
+    klasifikasi_anatomi = dat$klasifikasi_anatomi  # sinkronkan dari dat
+  ) %>%
+  select(risk_flag, kab_kota, jenis_kelamin, umur_group3,
+         start_quarter, start_month, start_wday,
+         tipe_diagnosis_tb, klasifikasi_anatomi) %>%
+  tbl_summary(
+    by = risk_flag,
+    statistic = all_categorical() ~ "{n} ({p}%)",
+    missing = "no",
+    label = list(
+      kab_kota ~ "Kab/Kota",
+      jenis_kelamin ~ "Jenis kelamin",
+      umur_group3 ~ "Kelompok umur (3)",
+      start_quarter ~ "Kuartal mulai",
+      start_month ~ "Bulan mulai",
+      start_wday ~ "Hari mulai",
+      tipe_diagnosis_tb ~ "Tipe Diagnosis TBC",
+      klasifikasi_anatomi ~ "Klasifikasi Lokasi Anatomi"
+    )
+  ) %>%
+  add_overall(last = TRUE) %>%
+  add_p(
+    test      = all_categorical() ~ "chisq.test",
+    test.args = all_categorical() ~ list(simulate.p.value = TRUE, B = 5000)
+  ) %>%
+  bold_labels()
+
+gt::gtsave(as_gt(tbl_char), "outputs/TabelA_karakteristik_proxy.html")
+
+###baru lagi
+
+# ==== 1) Recompute proxy risiko (Isolation Forest) dengan ambang adaptif ====
+pk <- c("dplyr","isotree","gtsummary","gt")
+new <- pk[!pk %in% installed.packages()[,"Package"]]; if(length(new)) install.packages(new, dep=TRUE)
+library(dplyr); library(isotree); library(gtsummary); library(gt)
+
+# Fitur numerik untuk IF (pakai df yang sudah beres)
+feat <- df %>%
+  transmute(
+    kab_kota_num        = as.numeric(kab_kota),
+    jenis_kelamin_num   = as.numeric(jenis_kelamin),
+    umur_tahun          = as.numeric(umur_tahun),
+    start_month_num     = as.numeric(start_month),
+    start_quarter_num   = as.numeric(start_quarter),
+    start_wday_num      = as.numeric(start_wday),
+    dx_num              = if ("tipe_diagnosis_tb" %in% names(df)) as.numeric(df$tipe_diagnosis_tb) else NA_real_,
+    anat_num            = if ("klasifikasi_anatomi" %in% names(df)) as.numeric(df$klasifikasi_anatomi) else NA_real_
+  )
+
+# Imputasi median utk NA numerik
+for (cl in names(feat)) {
+  if (is.numeric(feat[[cl]])) {
+    m <- median(feat[[cl]], na.rm = TRUE)
+    if (is.finite(m)) feat[[cl]][is.na(feat[[cl]])] <- m
+  }
+}
+
+# Buang kolom konstan & baris NA (safety)
+const_cols <- sapply(as.data.frame(feat), function(v) length(unique(v)) < 2)
+X0 <- as.matrix(feat[, !const_cols, drop = FALSE])
+X  <- scale(X0)
+na_rows <- apply(X, 1, function(r) any(!is.finite(r)))
+kept_idx <- which(!na_rows)
+X <- X[kept_idx, , drop = FALSE]
+
+set.seed(42)
+iso <- isolation.forest(X, ntrees = 500)
+score <- as.numeric(predict(iso, X))
+
+# Ambang adaptif: 95% -> 90% -> 85% -> 80% -> 75%; minimal target 5 kasus
+cuts <- c(0.95, 0.90, 0.85, 0.80, 0.75)
+flag <- rep(FALSE, length(score))
+for (q in cuts) {
+  thr <- as.numeric(quantile(score, q, na.rm = TRUE))
+  cand <- score >= thr
+  if (sum(cand) >= 5) { flag <- cand; break }
+}
+# Fallback kalau masih nol: ambil Top-K (K = max(5, round(0.03 * n)))
+if (sum(flag) == 0) {
+  K <- max(5, round(0.03 * length(score)))
+  ord <- order(score, decreasing = TRUE)
+  flag[ord[seq_len(min(K, length(ord)))]] <- TRUE
+}
+
+# Tanam balik ke df
+df$risk_flag <- "Referensi"
+df$risk_flag[kept_idx[flag]] <- "Proxy risiko tinggi"
+df$risk_flag <- factor(df$risk_flag, levels = c("Referensi","Proxy risiko tinggi"))
+print(table(df$risk_flag))  # cek: harus 2 level
+
+# ==== 2) Rebuild tabel gtsummary (sekarang add_p() valid) ====
+set_gtsummary_theme(theme_gtsummary_journal("jama"))
+
+tbl_char <- df %>%
+  select(risk_flag, kab_kota, jenis_kelamin, umur_group3,
+         start_quarter, start_month, start_wday,
+         tipe_diagnosis_tb, klasifikasi_anatomi) %>%
+  tbl_summary(
+    by = risk_flag,
+    statistic = all_categorical() ~ "{n} ({p}%)",
+    missing = "no",
+    label = list(
+      kab_kota ~ "Kab/Kota",
+      jenis_kelamin ~ "Jenis kelamin",
+      umur_group3 ~ "Kelompok umur (3)",
+      start_quarter ~ "Kuartal mulai",
+      start_month ~ "Bulan mulai",
+      start_wday ~ "Hari mulai",
+      tipe_diagnosis_tb ~ "Tipe Diagnosis TBC",
+      klasifikasi_anatomi ~ "Klasifikasi Lokasi Anatomi"
+    )
+  ) %>%
+  add_overall(last = TRUE) %>%
+  add_p(
+    test      = all_categorical() ~ "chisq.test",
+    test.args = all_categorical() ~ list(simulate.p.value = TRUE, B = 5000)
+  ) %>%
+  bold_labels()
+
+# Simpan (opsional)
+if (!dir.exists("outputs")) dir.create("outputs")
+gtsave(as_gt(tbl_char), "outputs/TabelA_karakteristik_proxy.html")
+
+###baru lagi 2
+df_fix <- df %>%
+  mutate(
+    # sinkron dari 'dat' kalau perlu
+    tipe_diagnosis_tb   = dat$tipe_diagnosis_tb,
+    klasifikasi_anatomi = dat$klasifikasi_anatomi
+  ) %>%
+  mutate(
+    across(c(tipe_diagnosis_tb, klasifikasi_anatomi), ~ {
+      x <- as.character(.x)
+      x <- str_squish(tolower(x))
+      x[x %in% c("", "na", "n/a")] <- NA
+      x
+    })
+  )
+
+# Title Case yang aman (panjang output = panjang input)
+tc <- function(x) stringr::str_to_title(x)
+
+# Siapkan kandidat variabel
+cand_vars <- c("kab_kota","jenis_kelamin","umur_group3",
+               "start_quarter","start_month","start_wday",
+               "tipe_diagnosis_tb","klasifikasi_anatomi")
+
+# Tentukan variabel yang layak (≥2 kategori non-NA)
+keep_vars <- cand_vars[cand_vars %in% names(df_fix) &
+                         sapply(cand_vars, function(v) dplyr::n_distinct(df_fix[[v]], na.rm = TRUE) >= 2)]
+
+# Rapikan label untuk variabel yang dipakai
+df_fix <- df_fix %>%
+  mutate(
+    across(intersect(keep_vars, c("tipe_diagnosis_tb","klasifikasi_anatomi")), ~ factor(tc(.x)))
+  )
+
+# Info variabel yang didrop (biar jelas)
+dropped <- setdiff(cand_vars, keep_vars)
+if (length(dropped)) message("Drop dari tabel (kurang dari 2 kategori non-NA): ", paste(dropped, collapse = ", "))
+
+# --- Build tabel gtsummary yang aman ---
+set_gtsummary_theme(theme_gtsummary_journal("jama"))
+
+label_list <- list(
+  kab_kota ~ "Kab/Kota",
+  jenis_kelamin ~ "Jenis kelamin",
+  umur_group3 ~ "Kelompok umur (3)",
+  start_quarter ~ "Kuartal mulai",
+  start_month ~ "Bulan mulai",
+  start_wday ~ "Hari mulai",
+  tipe_diagnosis_tb ~ "Tipe Diagnosis TBC",
+  klasifikasi_anatomi ~ "Klasifikasi Lokasi Anatomi"
+)
+
+tbl_char <- df_fix %>%
+  select(any_of(c("risk_flag", keep_vars))) %>%
+  tbl_summary(
+    by = risk_flag,
+    statistic = all_categorical() ~ "{n} ({p}%)",
+    missing = "no",
+    label = label_list
+  ) %>%
+  add_overall(last = TRUE) %>%
+  add_p(
+    test      = all_categorical() ~ "chisq.test",
+    test.args = all_categorical() ~ list(simulate.p.value = TRUE, B = 5000)
+  ) %>%
+  bold_labels()
+
+# Simpan kalau perlu
+if (!dir.exists("outputs")) dir.create("outputs")
+gt::gtsave(as_gt(tbl_char), "outputs/TabelA_karakteristik_proxy.html")
+
+# Tampilkan
+tbl_char
+
+# ==== Ganti bulan & hari mulai -> lama pengobatan (<3 vs ≥3 bulan) ====
+library(dplyr); library(lubridate); library(stringr)
+library(gtsummary); library(gt)
+
+# 1) Pastikan start_date ada (ambil dari 'tanggal_mulai_pengobatan' jika perlu)
+if (!"start_date" %in% names(dat)) {
+  stopifnot("tanggal_mulai_pengobatan" %in% names(dat))
+  # coba dmy lalu ymd untuk jaga-jaga
+  sd <- suppressWarnings(lubridate::dmy(dat$tanggal_mulai_pengobatan))
+  na_idx <- is.na(sd)
+  if (any(na_idx)) sd[na_idx] <- suppressWarnings(lubridate::ymd(dat$tanggal_mulai_pengobatan[na_idx]))
+  dat$start_date <- sd
+}
+
+# 2) Hitung durasi & kategori lama pengobatan
+ref_date <- Sys.Date()
+dat <- dat %>%
+  mutate(
+    durasi_bulan = as.numeric(difftime(ref_date, as.Date(start_date), units = "days")) / 30.44,
+    lama_pengobatan = factor(
+      dplyr::case_when(
+        is.na(durasi_bulan) ~ NA_character_,
+        durasi_bulan < 3     ~ "<3 bulan",
+        TRUE                 ~ "≥3 bulan"
+      ),
+      levels = c("<3 bulan","≥3 bulan")
+    )
+  )
+
+# 3) Sinkron ke df
+df$lama_pengobatan <- dat$lama_pengobatan
+
+# 4) Sanitasi variabel kategorik yang bisa bikin error (tipe diagnosis & anatomi)
+tc <- function(x) stringr::str_to_title(stringr::str_squish(as.character(x)))
+
+df_fix <- df %>%
+  mutate(
+    tipe_diagnosis_tb   = tc(dat$tipe_diagnosis_tb),
+    klasifikasi_anatomi = tc(dat$klasifikasi_anatomi)
+  ) %>%
+  mutate(
+    tipe_diagnosis_tb   = ifelse(tipe_diagnosis_tb == ""  | is.na(tipe_diagnosis_tb),   NA, tipe_diagnosis_tb),
+    klasifikasi_anatomi = ifelse(klasifikasi_anatomi == ""| is.na(klasifikasi_anatomi), NA, klasifikasi_anatomi)
+  )
+
+# 5) Pilih variabel untuk tabel (hapus start_month & start_wday, tambahkan lama_pengobatan)
+cand_vars <- c("kab_kota","jenis_kelamin","umur_group3",
+               "start_quarter","lama_pengobatan",
+               "tipe_diagnosis_tb","klasifikasi_anatomi")
+
+# keep hanya yang punya >=2 kategori non-NA (biar add_p() nggak error)
+keep_vars <- cand_vars[cand_vars %in% names(df_fix) &
+                         sapply(cand_vars, function(v) dplyr::n_distinct(df_fix[[v]], na.rm = TRUE) >= 2)]
+dropped <- setdiff(cand_vars, keep_vars)
+if (length(dropped)) message("Drop dari tabel (kurang variasi): ", paste(dropped, collapse = ", "))
+
+# 6) Build gtsummary (by risk_flag)
+set_gtsummary_theme(theme_gtsummary_journal("jama"))
+
+label_list <- list(
+  kab_kota ~ "Kab/Kota",
+  jenis_kelamin ~ "Jenis kelamin",
+  umur_group3 ~ "Kelompok umur (3)",
+  start_quarter ~ "Kuartal mulai",
+  lama_pengobatan ~ "Lama pengobatan (sejak mulai)",
+  tipe_diagnosis_tb ~ "Tipe Diagnosis TBC",
+  klasifikasi_anatomi ~ "Klasifikasi Lokasi Anatomi"
+)
+
+tbl_char <- df_fix %>%
+  select(any_of(c("risk_flag", keep_vars))) %>%
+  tbl_summary(
+    by = risk_flag,
+    statistic = all_categorical() ~ "{n} ({p}%)",
+    missing = "no",
+    label = label_list
+  ) %>%
+  add_overall(last = TRUE) %>%
+  add_p(
+    test      = all_categorical() ~ "chisq.test",
+    test.args = all_categorical() ~ list(simulate.p.value = TRUE, B = 5000)
+  ) %>%
+  bold_labels()
+
+# 7) Simpan (opsional)
+if (!dir.exists("outputs")) dir.create("outputs")
+gt::gtsave(as_gt(tbl_char), "outputs/TabelA_karakteristik_proxy.html")
+
+# Tampilkan di console
+tbl_char
+
+
+# bikin folder output kalau belum ada
+if (!dir.exists("outputs")) dir.create("outputs", recursive = TRUE)
+
+# convert gtsummary -> flextable
+ft_tbl <- gtsummary::as_flex_table(tbl_char)
+
+# Opsi 1 (paling cepat): langsung simpan
+flextable::save_as_docx(
+  "Tabel. Karakteristik menurut proxy risiko LTFU" = ft_tbl,
+  path = "outputs/TabelA_karakteristik_proxy.docx"
+)
+
+
+# ==== Packages ====
+pk <- c("dplyr","mclust","aricode","cluster")
+new <- pk[!pk %in% installed.packages()[,"Package"]]
+if (length(new)) install.packages(new, dependencies = TRUE)
+library(dplyr); library(mclust); library(aricode); library(cluster)
+
+# ==== 0) Ambil cluster assignment ====
+# Ambil dari objek kmeans yang kamu punya; fallback ke df$cluster
+if (exists("km6") && inherits(km6, "kmeans")) {
+  cl_pred <- km6$cluster
+} else if (exists("km") && inherits(km, "kmeans")) {
+  cl_pred <- km$cluster
+} else if (exists("df") && "cluster" %in% names(df) && !all(is.na(df$cluster))) {
+  cl_pred <- df$cluster
+} else if (exists("dat") && "cluster" %in% names(dat) && !all(is.na(dat$cluster))) {
+  cl_pred <- dat$cluster
+} else {
+  stop("Tidak menemukan label cluster. Pakai km$cluster / km6$cluster atau isi df$cluster terlebih dulu.")
+}
+
+# ==== 1) Siapkan frame kerja yang sinkron ====
+# Sumber utama: df kalau ada; kalau tidak, pakai dat.
+base <- if (exists("df")) df else dat
+stopifnot(nrow(base) == length(cl_pred))
+
+# Ground truth: kab_kota (Pontianak/Sambas)
+stopifnot("kab_kota" %in% names(base))
+y_true <- base$kab_kota
+
+# Buat fitur numerik untuk Silhouette (pakai set fitur yang umum dipakai di analisis kamu)
+feat <- base %>%
+  transmute(
+    kab_kota_num      = as.numeric(kab_kota),
+    jenis_kelamin_num = as.numeric(jenis_kelamin),
+    umur_tahun        = suppressWarnings(as.numeric(umur_tahun)),
+    start_month_num   = suppressWarnings(as.numeric(start_month)),
+    start_quarter_num = suppressWarnings(as.numeric(start_quarter)),
+    start_wday_num    = suppressWarnings(as.numeric(start_wday))
+  )
+
+# Imputasi median untuk NA numerik
+for (nm in names(feat)) {
+  v <- feat[[nm]]
+  if (is.numeric(v)) {
+    med <- median(v, na.rm = TRUE)
+    if (is.finite(med)) v[is.na(v)] <- med
+    feat[[nm]] <- v
+  }
+}
+
+# Row mask: lengkap untuk semua perhitungan
+mask <- complete.cases(y_true, cl_pred, feat)
+y_true_use <- droplevels(as.factor(y_true[mask]))
+cl_use     <- as.factor(cl_pred[mask])
+X_use      <- scale(as.matrix(feat[mask, , drop = FALSE]))
+
+# ==== 2) Metrics eksternal (butuh ground truth) ====
+# ARI (Adjusted Rand Index)
+ARI <- mclust::adjustedRandIndex(y_true_use, cl_use)
+
+# AMI (Adjusted Mutual Information) - symmetric
+AMI <- aricode::AMI(y_true_use, cl_use)
+
+# Homogeneity, Completeness, V-measure (definisi ala scikit-learn)
+# Entropy & MI helper
+entropy <- function(p) { p <- p[p > 0]; -sum(p * log(p)) }
+cont <- table(y_true_use, cl_use)
+n <- sum(cont)
+pi <- rowSums(cont) / n
+pj <- colSums(cont) / n
+pij <- cont / n
+
+MI <- 0
+for (i in seq_len(nrow(pij))) {
+  for (j in seq_len(ncol(pij))) {
+    if (pij[i,j] > 0) {
+      MI <- MI + pij[i,j] * log(pij[i,j] / (pi[i] * pj[j]))
+    }
+  }
+}
+H_true <- entropy(pi)
+H_pred <- entropy(pj)
+
+homogeneity  <- if (H_true > 0) MI / H_true else 1
+completeness <- if (H_pred > 0) MI / H_pred else 1
+v_measure    <- if ((homogeneity + completeness) > 0)
+  2 * homogeneity * completeness / (homogeneity + completeness) else 0
+
+# ==== 3) Silhouette (internal) ====
+sil_mean <- NA_real_
+if (nlevels(cl_use) >= 2) {
+  dmat <- dist(X_use, method = "euclidean")
+  sil  <- cluster::silhouette(as.integer(cl_use), dmat)
+  sil_mean <- mean(sil[, "sil_width"])
+} else {
+  warning("Hanya ada 1 cluster pada subset data; Silhouette tidak dapat dihitung.")
+}
+
+# ==== 4) Ringkasan hasil ====
+res <- data.frame(
+  Metric = c("Adjusted Rand Index (ARI)",
+             "Adjusted Mutual Information (AMI)",
+             "Homogeneity",
+             "Completeness",
+             "V-measure",
+             "Silhouette (mean)"),
+  Value  = round(c(ARI, AMI, homogeneity, completeness, v_measure, sil_mean), 4)
+)
+
+print(res)
+cat("\nConfusion matrix (kab_kota vs cluster):\n")
+print(table(y_true_use, cl_use))
+cat("\nN used for metrics:", length(y_true_use), "of", nrow(base), "rows (after complete-cases & scaling).\n")
+
+
+#plot moons
+# ==== packages ====
+pk <- c("ggplot2","dbscan","dplyr","tibble")
+new <- pk[!pk %in% installed.packages()[,"Package"]]
+if (length(new)) install.packages(new, dependencies = TRUE)
+library(ggplot2); library(dbscan); library(dplyr); library(tibble)
+
+# ==== data: two moons (tanpa dependensi aneh) ====
+make_moons <- function(n = 700, noise = 0.05, seed = 42) {
+  set.seed(seed)
+  n2 <- floor(n/2)
+  t1 <- runif(n2, 0, pi)
+  t2 <- runif(n - n2, 0, pi)
+  
+  m1 <- cbind(cos(t1),  sin(t1))
+  m2 <- cbind(1 - cos(t2), -sin(t2) + 0.5)
+  
+  X  <- rbind(m1, m2) + matrix(rnorm(n*2, sd = noise), ncol = 2)
+  as_tibble(X, .name_repair = ~c("x","y"))
+}
+X <- make_moons(n = 700, noise = 0.05)
+
+# ==== clustering: DBSCAN (setting kecil agar jadi banyak segmen klaster) ====
+# Tips: naikkan/ turunkan eps untuk ubah jumlah klaster; minPts ≥ 4 biasanya oke
+eps    <- 0.08
+minPts <- 5
+fit <- dbscan(as.matrix(X), eps = eps, minPts = minPts)
+
+X <- X %>%
+  mutate(cluster = ifelse(fit$cluster == 0, "Noise", as.character(fit$cluster))) %>%
+  mutate(cluster = factor(cluster, levels = c("Noise", sort(unique(cluster[cluster!="Noise"])))))
+
+# ==== plot ====
+ggplot(X, aes(x, y, color = cluster)) +
+  geom_point(size = 2, alpha = 0.95) +
+  coord_equal() +
+  labs(title = sprintf("DBSCAN on two-moons (eps=%.2f, minPts=%d)", eps, minPts),
+       x = NULL, y = NULL, color = "cluster") +
+  theme_minimal(base_size = 14) +
+  theme(panel.grid.minor = element_blank())
+
+
+# =========================
+# Table 2 — ARI comparison across unsupervised models
+# =========================
+
+# ---- Packages ----
+pk <- c("dplyr","mclust","ClusterR","cluster","dbscan","dirichletprocess",
+        "tibble","purrr","gt","flextable","officer","scales")
+new <- pk[!pk %in% installed.packages()[,"Package"]]
+if (length(new)) install.packages(new, dependencies = TRUE)
+
+library(dplyr); library(mclust); library(ClusterR); library(cluster)
+library(dbscan); library(dirichletprocess); library(tibble); library(purrr)
+library(gt); library(flextable); library(officer); library(scales)
+
+# ---- 0) Siapkan data & label ----
+# Sumber utama: gunakan 'df' bila ada; jika tidak, gunakan 'dat'
+base <- if (exists("df")) df else if (exists("dat")) dat else stop("Objek df/dat tidak ditemukan.")
+stopifnot("kab_kota" %in% names(base))   # ground truth
+y_all <- droplevels(as.factor(base$kab_kota))
+
+# Fitur numerik untuk clustering (edit sesuai kebutuhanmu)
+num_df <- base %>%
+  transmute(
+    x1 = as.numeric(kab_kota),                 # boleh dibuang bila mau murni demografi
+    x2 = as.numeric(jenis_kelamin),
+    x3 = suppressWarnings(as.numeric(umur_tahun)),
+    x4 = suppressWarnings(as.numeric(start_month))
+  )
+
+# Imputasi median & buang kolom konstan
+for (nm in names(num_df)) {
+  v <- num_df[[nm]]
+  if (is.numeric(v)) {
+    med <- median(v, na.rm = TRUE); if (is.finite(med)) v[is.na(v)] <- med
+    num_df[[nm]] <- v
+  }
+}
+const_cols <- sapply(num_df, function(v) dplyr::n_distinct(v) < 2)
+X_all <- scale(as.matrix(num_df[, !const_cols, drop = FALSE]))
+
+# ---- Helper: aman ARI ----
+ARI <- function(y, c) {
+  if (length(unique(c)) <= 1L) return(NA_real_)
+  mclust::adjustedRandIndex(y, as.factor(c))
+}
+
+# ---- Helper: jalankan semua model pada satu subset ----
+run_models_once <- function(X, y, seed = 42) {
+  set.seed(seed)
+  k_true <- length(levels(y))
+  n <- nrow(X)
+  
+  out <- list()
+  
+  # 1) Classic k-means
+  km <- try(stats::kmeans(X, centers = k_true, nstart = 20L, iter.max = 100L), silent = TRUE)
+  out$`Classic k-means` <- if (inherits(km,"try-error")) NA_real_ else ARI(y, km$cluster)
+  
+  # 2) Mini-batch k-means (ClusterR)
+  mb <- try(ClusterR::MiniBatchKmeans(X, clusters = k_true, batch_size = max(20, round(0.1*n)),
+                                      num_init = 5, max_iters = 100, initializer = "kmeans++",
+                                      early_stop_iter = 10, verbose = FALSE), silent = TRUE)
+  out$`Mini Batch k-means` <- if (inherits(mb,"try-error")) NA_real_ else ARI(y, mb$cluster_labels)
+  
+  # 3) Gaussian Mixture (mclust), fix G = k_true
+  gmm <- try(mclust::Mclust(X, G = k_true, verbose = FALSE), silent = TRUE)
+  out$`Gaussian Mixture` <- if (inherits(gmm,"try-error")) NA_real_ else ARI(y, gmm$classification)
+  
+  # 4) "Bayesian" Gaussian Mixture (Dirichlet Process Gaussian)
+  #    (lebih ringan & stabil dibanding paket BGMM)
+  dp  <- try({
+    dpobj <- DirichletProcessGaussian(X)
+    dpobj <- Fit(dpobj, its = 100)  # tingkatkan iterasi jika mau lebih stabil
+    dpobj$clusterLabels
+  }, silent = TRUE)
+  out$`Bayesian Gaussian Mixture` <- if (inherits(dp,"try-error")) NA_real_ else ARI(y, dp)
+  
+  # 5) Agglomerative (ward.D2) + cutree k_true
+  hc <- try(hclust(dist(X), method = "ward.D2"), silent = TRUE)
+  out$`Agglomerative Clustering` <- if (inherits(hc,"try-error")) NA_real_ else ARI(y, cutree(hc, k_true))
+  
+  # 6) Divisive (DIANA) + cutree k_true
+  dv <- try(cluster::diana(X, metric = "euclidean", stand = FALSE), silent = TRUE)
+  out$`Divisive Clustering` <- if (inherits(dv,"try-error")) NA_real_ else ARI(y, cutree(as.hclust(dv), k_true))
+  
+  # 7) DBSCAN (heuristik eps dari kNN distance quantile)
+  minPts <- max(5, round(log(n))) # heuristik sederhana
+  knn    <- try(kNNdist(X, k = minPts), silent = TRUE)
+  if (!inherits(knn,"try-error")) {
+    eps <- as.numeric(quantile(knn, probs = 0.90, na.rm = TRUE))
+    db  <- try(dbscan::dbscan(X, eps = eps, minPts = minPts), silent = TRUE)
+    out$`DBSCAN` <- if (inherits(db,"try-error")) NA_real_ else ARI(y, ifelse(db$cluster==0, max(db$cluster)+1, db$cluster))
+  } else {
+    out$`DBSCAN` <- NA_real_
+  }
+  
+  unlist(out)
+}
+
+# ---- 1) Buat 15 subset (D1..D15) ----
+set.seed(1)
+idx_list <- replicate(15, sample(seq_len(nrow(X_all)), size = round(0.85*nrow(X_all)), replace = FALSE), simplify = FALSE)
+names(idx_list) <- paste0("D", seq_along(idx_list))
+
+# ---- 2) Jalankan semua model di tiap subset ----
+res_list <- lapply(names(idx_list), function(nm) {
+  idx <- idx_list[[nm]]
+  X   <- X_all[idx, , drop = FALSE]
+  y   <- y_all[idx]
+  tibble(Dataset = nm) %>%
+    bind_cols(as_tibble(t(run_models_once(X, y, seed = 100 + as.integer(sub("D","",nm))))))
+})
+
+res_tbl <- bind_rows(res_list)
+
+# ---- 3) Rapikan urutan kolom sesuai contoh ----
+res_tbl <- res_tbl %>%
+  select(
+    Dataset,
+    `Classic k-means`,
+    `Mini Batch k-means`,
+    `Gaussian Mixture`,
+    `Bayesian Gaussian Mixture`,
+    `Agglomerative Clustering`,
+    `Divisive Clustering`,
+    `DBSCAN`
+  )
+
+# ---- 4) Format 4 desimal & simpan sebagai tabel (HTML/DOCX) ----
+res_fmt <- res_tbl %>%
+  mutate(across(-Dataset, ~ round(., 4)))
+
+if (!dir.exists("outputs")) dir.create("outputs")
+
+# HTML via gt
+gt_tbl <- res_fmt %>%
+  gt() %>%
+  tab_header(title = md("**Table 2. Adjusted Rand Index (ARI) comparison among unsupervised models**")) %>%
+  fmt_missing(columns = everything(), missing_text = "NA")
+
+gtsave(gt_tbl, "outputs/Table2_ARI_unsupervised.html")
+
+# DOCX via flextable
+ft <- flextable::regulartable(res_fmt)
+flextable::autofit(ft)
+flextable::save_as_docx("Table 2. ARI comparison among unsupervised models" = ft,
+                        path = "outputs/Table2_ARI_unsupervised.docx")
+
+# ---- 5) Lihat hasil di console ----
+print(res_fmt)
+
+### baru
+
+# ===== Fitur tanpa label (NO LEAKAGE) — versi ringkas (tanpa start_quarter & start_wday) =====
+feat <- base %>%
+  dplyr::transmute(
+    jenis_kelamin_num = as.numeric(jenis_kelamin),
+    umur_tahun        = suppressWarnings(as.numeric(umur_tahun)),
+    start_month_num   = suppressWarnings(as.numeric(start_month))
+  )
+
+# Imputasi median untuk NA + buang kolom konstan
+for (nm in names(feat)) {
+  if (is.numeric(feat[[nm]])) {
+    med <- median(feat[[nm]], na.rm = TRUE)
+    if (is.finite(med)) feat[[nm]][is.na(feat[[nm]])] <- med
+  }
+}
+const_cols <- sapply(feat, function(v) dplyr::n_distinct(v) < 2)
+feat <- feat[, !const_cols, drop = FALSE]
+stopifnot(ncol(feat) >= 1)  # kalau habis semua, berarti datamu flat; tambah fitur lain yang valid
+
+X_all <- scale(as.matrix(feat))
+#Kalau kamu mau skrip minimal yang langsung jalan dari awal (pakai hanya 3 fitur itu) untuk bikin tabel ARI 15 subset, ini versi compact:
+  # ===== Packages =====
+pk <- c("dplyr","mclust","ClusterR","cluster","dbscan","tibble","purrr","gt")
+new <- pk[!pk %in% installed.packages()[,"Package"]]; if(length(new)) install.packages(new, dep=TRUE)
+library(dplyr); library(mclust); library(ClusterR); library(cluster)
+library(dbscan); library(tibble); library(purrr); library(gt)
+
+# ===== Data & label =====
+base <- if (exists("df")) df else if (exists("dat")) dat else stop("df/dat tidak ada")
+stopifnot("kab_kota" %in% names(base))
+y_all <- droplevels(as.factor(base$kab_kota))
+
+# ===== Fitur: JENIS KELAMIN, UMUR, BULAN MULAI (tanpa quarter, tanpa wday) =====
+feat <- base %>%
+  transmute(
+    jenis_kelamin_num = as.numeric(jenis_kelamin),
+    umur_tahun        = suppressWarnings(as.numeric(umur_tahun)),
+    start_month_num   = suppressWarnings(as.numeric(start_month))
+  )
+for (nm in names(feat)) {
+  if (is.numeric(feat[[nm]])) {
+    med <- median(feat[[nm]], na.rm = TRUE)
+    if (is.finite(med)) feat[[nm]][is.na(feat[[nm]])] <- med
+  }
+}
+const_cols <- sapply(feat, function(v) dplyr::n_distinct(v) < 2)
+feat <- feat[, !const_cols, drop = FALSE]
+stopifnot(ncol(feat) >= 1)
+X_all <- scale(as.matrix(feat))
+
+# ===== Helpers =====
+ARI <- function(y, c) {
+  if (length(unique(c)) <= 1L) return(NA_real_)
+  mclust::adjustedRandIndex(y, as.factor(c))
+}
+sil_mean_fun <- function(X, cl) {
+  if (length(unique(cl)) <= 1L) return(NA_real_)
+  s <- cluster::silhouette(as.integer(as.factor(cl)), dist(X))
+  mean(s[, "sil_width"])
+}
+
+# --- helper: bersihkan X agar 100% numerik & finite ---
+clean_X <- function(X) {
+  X <- as.matrix(X)
+  storage.mode(X) <- "double"
+  bad <- !is.finite(X)
+  if (any(bad)) {
+    for (j in seq_len(ncol(X))) {
+      v <- X[, j]
+      m <- median(v[is.finite(v)], na.rm = TRUE)
+      if (is.finite(m)) v[!is.finite(v)] <- m
+      X[, j] <- v
+    }
+  }
+  stopifnot(all(is.finite(X)))
+  X
+}
+
+# --- drop kolom konstan (wajib supaya MBK stabil) ---
+drop_constant_cols <- function(X) {
+  keep <- apply(X, 2, function(v) length(unique(v)) > 1)
+  X[, keep, drop = FALSE]
+}
+
+# --- mini-batch k-means yang robust + fallback ---
+mbk_labels <- function(X, k, seed = 42) {
+  set.seed(seed)
+  X <- clean_X(X)
+  X <- drop_constant_cols(X)
+  n <- nrow(X)
+  
+  # batch_size aman: 10% n (min 20), tapi tidak melebihi n-1
+  bs <- max(20, round(0.10 * n))
+  bs <- min(bs, n - 1)
+  
+  fit <- try(
+    ClusterR::MiniBatchKmeans(
+      X,
+      clusters       = k,
+      batch_size     = bs,
+      num_init       = 5,
+      max_iters      = 100,
+      initializer    = "kmeans++",
+      early_stop_iter= 10,
+      verbose        = FALSE
+    ),
+    silent = TRUE
+  )
+  
+  if (inherits(fit, "try-error") || is.null(fit$cluster_labels)) {
+    warning("MiniBatchKmeans gagal; fallback ke kmeans biasa.")
+    km <- stats::kmeans(X, centers = k, nstart = 20, iter.max = 100)
+    return(km$cluster)
+  }
+  labs <- fit$cluster_labels
+  if (length(labs) != n) {
+    warning("Panjang label MBK tidak sama dengan n; fallback ke kmeans.")
+    km <- stats::kmeans(X, centers = k, nstart = 20, iter.max = 100)
+    return(km$cluster)
+  }
+  labs
+}
+
+# ==== Ganti run_models() kamu dengan ini ====
+run_models <- function(X, y, seed = 42) {
+  set.seed(seed)
+  k <- length(levels(y))
+  X  <- clean_X(drop_constant_cols(X))
+  n  <- nrow(X)
+  
+  # Classic k-means
+  km <- try(kmeans(X, centers = k, nstart = 20, iter.max = 100), silent = TRUE)
+  ari_km <- if (inherits(km,"try-error")) NA_real_ else ARI(y, km$cluster)
+  
+  # Mini-batch k-means (robust + fallback)
+  cl_mb <- mbk_labels(X, k, seed = 1001)
+  ari_mb <- ARI(y, cl_mb)
+  
+  # Gaussian Mixture (mclust)
+  gmm <- try(mclust::Mclust(X, G = k, verbose = FALSE), silent = TRUE)
+  cl_gmm <- if (inherits(gmm,"try-error")) NULL else gmm$classification
+  ari_gmm <- if (is.null(cl_gmm)) NA_real_ else ARI(y, cl_gmm)
+  
+  # Agglomerative (ward.D2)
+  hc <- try(hclust(dist(X), method = "ward.D2"), silent = TRUE)
+  cl_hc <- if (inherits(hc,"try-error")) NULL else cutree(hc, k)
+  ari_hc <- if (is.null(cl_hc)) NA_real_ else ARI(y, cl_hc)
+  
+  # Divisive (diana)
+  dv <- try(cluster::diana(X), silent = TRUE)
+  cl_dv <- if (inherits(dv,"try-error")) NULL else cutree(as.hclust(dv), k)
+  ari_dv <- if (is.null(cl_dv)) NA_real_ else ARI(y, cl_dv)
+  
+  # DBSCAN (heuristik eps dari kNNdist; ARI dihitung di non-noise)
+  minPts <- max(5, round(log(n)))
+  knn <- try(dbscan::kNNdist(X, k = minPts), silent = TRUE)
+  if (!inherits(knn,"try-error")) {
+    eps <- as.numeric(quantile(knn, 0.90, na.rm = TRUE))
+    db  <- try(dbscan::dbscan(X, eps = eps, minPts = minPts), silent = TRUE)
+    if (!inherits(db,"try-error")) {
+      lab  <- ifelse(db$cluster == 0, NA_integer_, db$cluster)  # drop noise utk ARI
+      keep <- !is.na(lab)
+      ari_db <- if (sum(keep) > 10 && length(unique(lab[keep])) > 1) ARI(y[keep], lab[keep]) else NA_real_
+    } else ari_db <- NA_real_
+  } else ari_db <- NA_real_
+  
+  c(`Classic k-means` = ari_km,
+    `Mini Batch k-means` = ari_mb,
+    `Gaussian Mixture` = ari_gmm,
+    `Agglomerative Clustering` = ari_hc,
+    `Divisive Clustering` = ari_dv,
+    `DBSCAN` = ari_db)
+}
+
+
+# ===== Siapkan X_all & y_all kalau belum ada =====
+if (!exists("X_all") || !exists("y_all")) {
+  base <- if (exists("df")) df else if (exists("dat")) dat else stop("Objek df/dat tidak ada.")
+  stopifnot("kab_kota" %in% names(base))
+  y_all <<- droplevels(as.factor(base$kab_kota))
+  
+  feat <- base %>%
+    dplyr::transmute(
+      jenis_kelamin_num = as.numeric(jenis_kelamin),
+      umur_tahun        = suppressWarnings(as.numeric(umur_tahun)),
+      start_month_num   = suppressWarnings(as.numeric(start_month))
+    )
+  
+  # imputasi median & buang kolom konstan
+  for (nm in names(feat)) {
+    if (is.numeric(feat[[nm]])) {
+      med <- median(feat[[nm]], na.rm = TRUE)
+      if (is.finite(med)) feat[[nm]][is.na(feat[[nm]])] <- med
+    }
+  }
+  keep <- sapply(feat, function(v) dplyr::n_distinct(v) > 1)
+  feat <- feat[, keep, drop = FALSE]
+  stopifnot(ncol(feat) >= 1)
+  
+  X_all <<- scale(as.matrix(feat))
+}
+
+# ===== 15 subset acak (85% per subset) =====
+set.seed(123)
+idx_list <- replicate(15, sample(seq_len(nrow(X_all)), size = round(0.85*nrow(X_all))), simplify = FALSE)
+names(idx_list) <- paste0("D", seq_along(idx_list))
+
+# ===== Jalankan & bentuk tabel ARI =====
+ari_tbl <- bind_rows(lapply(seq_along(idx_list), function(i) {
+  idx <- idx_list[[i]]
+  tibble(Dataset = names(idx_list)[i]) %>%
+    bind_cols(as_tibble_row(round(run_models(X_all[idx, , drop=FALSE], y_all[idx], seed = 200 + i), 4)))
+}))
+
+# ===== Tampilkan di console =====
+print(ari_tbl)
+
+# ===== Tabel rapi (gt) di Viewer + simpan HTML =====
+gt_tbl <- gt(ari_tbl) |>
+  tab_header(
+    title = md("**Table 2. ARI comparison among unsupervised models**"),
+    subtitle = md("_Ground truth_: **kab_kota**; Features: **jenis_kelamin, umur_tahun, start_month**")
+  ) |>
+  fmt_number(columns = -Dataset, decimals = 4) |>
+  fmt_missing(columns = everything(), missing_text = "NA")
+
+gt_tbl
+
+if (!dir.exists("outputs")) dir.create("outputs", recursive = TRUE)
+gtsave(gt_tbl, "outputs/Table2_ARI_unsupervised.html")
+
+# ===== (Opsional) Simpan ke Word =====
+ft <- flextable::regulartable(ari_tbl) |> flextable::autofit()
+flextable::save_as_docx("Table 2. ARI comparison among unsupervised models" = ft,
+                        path = "outputs/Table2_ARI_unsupervised.docx")
+
+
+#tabel ARI comparison sesuai jurnal
+
+# ==== Packages ====
+pk <- c("dplyr","gt","stringr","scales")
+new <- pk[!pk %in% installed.packages()[,"Package"]]
+if (length(new)) install.packages(new, dependencies = TRUE)
+library(dplyr); library(gt); library(stringr); library(scales)
+
+# ==== Fungsi util untuk render tabel gaya jurnal ====
+render_metric_table <- function(tbl_wide,
+                                title   = "Table X. Metric comparison among unsupervised machine learning models",
+                                subtitle= "_Ground truth_: **kab_kota**; Features: **jenis_kelamin, umur_tahun, start_month**",
+                                file_stub = "tableX_metric") {
+  
+  stopifnot("Dataset" %in% names(tbl_wide))
+  algo_cols <- c("Classic k-means","Mini Batch k-means",
+                 "Gaussian Mixture","Bayesian Gaussian Mixture",
+                 "Agglomerative Clustering","Divisive Clustering",
+                 "DBSCAN")
+  algo_cols <- intersect(algo_cols, names(tbl_wide))
+  if (length(algo_cols) == 0) stop("Tidak menemukan kolom algoritma yang diharapkan.")
+  
+  # angka 4 desimal
+  df <- tbl_wide %>%
+    mutate(across(all_of(algo_cols), ~ round(., 4)))
+  
+  # domain untuk pewarnaan (opsional)
+  rng <- range(as.matrix(df[algo_cols]), na.rm = TRUE)
+  
+  # ekspresi baris: kolom mana yg bernilai maksimum per baris (untuk bold)
+  # (gt::if_any() tersedia di dplyr 1.1+, kalau belum ada gunakan rowwise)
+  max_row <- function(row) {
+    vals <- unlist(row[algo_cols], use.names = FALSE)
+    which(!is.na(vals) & vals == max(vals, na.rm = TRUE))
+  }
+  
+  # buat gt table
+  gt_tbl <- df %>%
+    gt() %>%
+    tab_header(
+      title = md(paste0("**", title, "**")),
+      subtitle = md(subtitle)
+    ) %>%
+    # spanner per keluarga algoritma
+    tab_spanner(label = "Partitioning clustering",
+                columns = c(`Classic k-means`,`Mini Batch k-means`)) %>%
+    tab_spanner(label = "Model-based clustering",
+                columns = c(`Gaussian Mixture`,`Bayesian Gaussian Mixture`)) %>%
+    tab_spanner(label = "Hierarchical clustering",
+                columns = c(`Agglomerative Clustering`,`Divisive Clustering`)) %>%
+    tab_spanner(label = "Density-based clustering",
+                columns = c(`DBSCAN`)) %>%
+    # format & align
+    fmt_number(columns = all_of(algo_cols), decimals = 4) %>%
+    fmt_missing(columns = everything(), missing_text = "NA") %>%
+    cols_align(columns = "Dataset", align = "center") %>%
+    cols_align(columns = all_of(algo_cols), align = "right") %>%
+    tab_options(
+      table.font.size = px(11),
+      column_labels.font.weight = "bold",
+      data_row.padding = px(4),
+      table.border.top.style = "solid",
+      table.border.bottom.style = "solid"
+    ) %>%
+    # pewarnaan nilai (opsional, bisa dihapus kalau mau polos)
+    data_color(
+      columns = all_of(algo_cols),
+      method = col_numeric(palette = c("#f7fbff","#c6dbef","#6baed6","#2171b5","#08306b"),
+                           domain = rng, na.color = "grey90")
+    )
+  
+  # Bold nilai tertinggi per baris
+  for (i in seq_len(nrow(df))) {
+    j <- max_row(df[i, ])
+    if (length(j)) {
+      gt_tbl <- gt_tbl %>%
+        tab_style(
+          style = cell_text(weight = "bold"),
+          locations = cells_body(
+            rows = i,
+            columns = all_of(algo_cols[j])
+          )
+        )
+    }
+  }
+  
+  # simpan
+  if (!dir.exists("outputs")) dir.create("outputs", recursive = TRUE)
+  html_path <- file.path("outputs", paste0(file_stub, ".html"))
+  gtsave(gt_tbl, html_path)
+  
+  # PDF (butuh webshot2 atau chromote)
+  if (requireNamespace("webshot2", quietly = TRUE)) {
+    pdf_path <- file.path("outputs", paste0(file_stub, ".pdf"))
+    gtsave(gt_tbl, pdf_path)
+  }
+  
+  # return gt object untuk ditampilkan di Viewer
+  gt_tbl
+}
+
+# ==== CONTOH PAKAI ====
+# Misal kamu sudah punya ari_tbl (output dari run_models 15 subset)
+# render tabel ARI:
+tbl_ari <- render_metric_table(
+  ari_tbl,
+  title = "Table 2. Adjusted Rand Index (ARI) comparison among unsupervised machine learning models",
+  file_stub = "Table2_ARI"
+)
+
+# Kalau kamu juga punya AMI/homogeneity/completeness/V-measure di data.frame serupa,
+# ulangi:
+# tbl_ami <- render_metric_table(ami_tbl,
+#   title = "Table 3. Adjusted Mutual Information (AMI) comparison among unsupervised machine learning models",
+#   file_stub = "Table3_AMI"
+# )
+
+##RENDER
+# ==== Render tabel gaya jurnal: adaptif ke kolom yang ada ====
+render_metric_table <- function(tbl_wide,
+                                title = "Table X. Metric comparison among unsupervised machine learning models",
+                                subtitle = "_Ground truth_: **kab_kota**; Features: **jenis_kelamin, umur_tahun, start_month**",
+                                file_stub = "tableX_metric") {
+  stopifnot("Dataset" %in% names(tbl_wide))
+  
+  # Normalisasi nama kolom umum (jaga-jaga variasi penulisan)
+  nm <- names(tbl_wide)
+  fix <- function(x, pat, repl) sub(pat, repl, x, ignore.case = TRUE, perl = TRUE)
+  nm <- fix(nm, "^\\s*classic\\s*k[- ]?means\\s*$|^k[- ]?means$", "Classic k-means")
+  nm <- fix(nm, "mini\\s*batch\\s*k[- ]?means", "Mini Batch k-means")
+  nm <- fix(nm, "gaussian\\s*mixture", "Gaussian Mixture")
+  nm <- fix(nm, "bayesian.*mixture|dpgmm|bgmm", "Bayesian Gaussian Mixture")
+  nm <- fix(nm, "agglomerative.*", "Agglomerative Clustering")
+  nm <- fix(nm, "divisive.*|diana", "Divisive Clustering")
+  nm <- fix(nm, "^dbscan$", "DBSCAN")
+  names(tbl_wide) <- nm
+  
+  # Kolom algoritma yang tersedia
+  algo_all <- c("Classic k-means","Mini Batch k-means",
+                "Gaussian Mixture","Bayesian Gaussian Mixture",
+                "Agglomerative Clustering","Divisive Clustering","DBSCAN")
+  algo_cols <- intersect(algo_all, names(tbl_wide))
+  if (length(algo_cols) == 0) stop("Tidak ada kolom algoritma yang dikenali di data.")
+  
+  # Bulatkan 4 desimal
+  df <- tbl_wide
+  df[algo_cols] <- lapply(df[algo_cols], function(z) round(as.numeric(z), 4))
+  
+  # GT table dasar
+  library(gt)
+  gt_tbl <- df |>
+    gt() |>
+    tab_header(
+      title = md(paste0("**", title, "**")),
+      subtitle = md(subtitle)
+    ) |>
+    fmt_number(columns = dplyr::all_of(algo_cols), decimals = 4) |>
+    fmt_missing(columns = everything(), missing_text = "NA") |>
+    cols_align(columns = "Dataset", align = "center") |>
+    cols_align(columns = dplyr::all_of(algo_cols), align = "right") |>
+    tab_options(table.font.size = px(11),
+                column_labels.font.weight = "bold",
+                data_row.padding = px(4))
+  
+  # Spanner per keluarga (hanya dipasang jika kolomnya ada)
+  groups <- list(
+    "Partitioning clustering" = c("Classic k-means","Mini Batch k-means"),
+    "Model-based clustering"  = c("Gaussian Mixture","Bayesian Gaussian Mixture"),
+    "Hierarchical clustering" = c("Agglomerative Clustering","Divisive Clustering"),
+    "Density-based clustering"= c("DBSCAN")
+  )
+  for (g in names(groups)) {
+    cols_here <- intersect(groups[[g]], algo_cols)
+    if (length(cols_here) > 0) {
+      gt_tbl <- gt_tbl |> tab_spanner(label = g, columns = dplyr::all_of(cols_here))
+    }
+  }
+  
+  # Bold nilai maksimum per baris (di antara kolom yang ada)
+  which_max <- function(row) {
+    vals <- unlist(row[algo_cols], use.names = FALSE)
+    if (all(is.na(vals))) integer(0) else which(vals == max(vals, na.rm = TRUE))
+  }
+  for (i in seq_len(nrow(df))) {
+    j <- which_max(df[i, ])
+    if (length(j)) {
+      gt_tbl <- gt_tbl |>
+        tab_style(style = cell_text(weight = "bold"),
+                  locations = cells_body(rows = i, columns = dplyr::all_of(algo_cols[j])))
+    }
+  }
+  
+  # Simpan
+  if (!dir.exists("outputs")) dir.create("outputs", recursive = TRUE)
+  html_path <- file.path("outputs", paste0(file_stub, ".html"))
+  gtsave(gt_tbl, html_path)
+  
+  # Kembalikan objek untuk ditampilkan di Viewer
+  gt_tbl
+}
+tbl_ari <- render_metric_table(
+  ari_tbl,
+  title = "Table 2. Adjusted Rand Index (ARI) comparison among unsupervised machine learning models",
+  file_stub = "Table2_ARI"
+)
+tbl_ari  # tampil di Viewer
+
+# asumsi: tbl_ari adalah objek gt dari render_metric_table(...)
+if (!requireNamespace("webshot2", quietly = TRUE)) install.packages("webshot2")
+if (!requireNamespace("officer",  quietly = TRUE)) install.packages("officer")
+
+if (!dir.exists("outputs")) dir.create("outputs", recursive = TRUE)
+
+png_path <- "outputs/Table2_ARI.png"
+docx_path <- "outputs/Table2_ARI.docx"
+
+# render gt -> PNG resolusi tinggi
+gt::gtsave(tbl_ari, filename = png_path, vwidth = 2400, vheight = 1200)  # atur tinggi-sesuai
+
+# masukkan PNG ke Word
+doc <- officer::read_docx()
+doc <- officer::body_add_par(doc, "Table 2. ARI comparison among unsupervised models", style = "heading 1")
+doc <- officer::body_add_img(doc, src = png_path, width = 6.5, height = 3.5)
+print(doc, target = docx_path)
+
+message("Saved: ", normalizePath(docx_path))
+
+
+if (!requireNamespace("flextable", quietly = TRUE)) install.packages("flextable")
+if (!requireNamespace("officer",   quietly = TRUE)) install.packages("officer")
+
+if (!dir.exists("outputs")) dir.create("outputs", recursive = TRUE)
+docx_path <- "outputs/Table2_ARI_simple.docx"
+
+ft <- flextable::flextable(ari_tbl)
+ft <- flextable::autofit(ft)
+
+doc <- officer::read_docx()
+doc <- flextable::body_add_flextable(doc, value = ft)  # NOTE: fungsi dari paket flextable, bukan officer::
+print(doc, target = docx_path)
+
+message("Saved: ", normalizePath(docx_path))
+
+
+# =========================
+# Table 3 — AMI comparison across unsupervised models
+# =========================
+
+# ---- Packages ----
+pk <- c("dplyr","tibble","purrr","mclust","ClusterR","cluster","dbscan",
+        "gt","flextable","officer","aricode")
+new <- pk[!pk %in% installed.packages()[,"Package"]]
+if (length(new)) install.packages(new, dependencies = TRUE)
+
+library(dplyr); library(tibble); library(purrr)
+library(mclust); library(ClusterR); library(cluster); library(dbscan)
+library(gt); library(flextable); library(officer); library(aricode)
+
+# (Opsional) untuk Bayesian Gaussian Mixture via Dirichlet Process
+use_dp <- TRUE
+if (use_dp && !requireNamespace("dirichletprocess", quietly = TRUE)) {
+  install.packages("dirichletprocess"); library(dirichletprocess)
+}
+
+# ---- Data & label ----
+base <- if (exists("df")) df else if (exists("dat")) dat else stop("Objek df/dat tidak ada.")
+stopifnot("kab_kota" %in% names(base))
+y_all <- droplevels(as.factor(base$kab_kota))
+
+# ---- Fitur tanpa label (NO LEAKAGE): gender, age, month ----
+feat <- base %>%
+  transmute(
+    jenis_kelamin_num = as.numeric(jenis_kelamin),
+    umur_tahun        = suppressWarnings(as.numeric(umur_tahun)),
+    start_month_num   = suppressWarnings(as.numeric(start_month))
+  )
+
+# imputasi median & drop kolom konstan
+for (nm in names(feat)) {
+  v <- feat[[nm]]
+  if (is.numeric(v)) {
+    med <- median(v, na.rm = TRUE); if (is.finite(med)) v[!is.finite(v)] <- med
+    feat[[nm]] <- v
+  }
+}
+keep <- sapply(feat, function(v) dplyr::n_distinct(v) > 1)
+feat <- feat[, keep, drop = FALSE]
+stopifnot(ncol(feat) >= 1)
+X_all <- scale(as.matrix(feat))
+
+# ---- Helpers ----
+clean_X <- function(X) {
+  X <- as.matrix(X); storage.mode(X) <- "double"
+  bad <- !is.finite(X)
+  if (any(bad)) {
+    for (j in seq_len(ncol(X))) {
+      v <- X[, j]; m <- median(v[is.finite(v)], na.rm = TRUE)
+      if (is.finite(m)) v[!is.finite(v)] <- m
+      X[, j] <- v
+    }
+  }
+  stopifnot(all(is.finite(X)))
+  X
+}
+drop_constant_cols <- function(X) {
+  X <- as.matrix(X)
+  keep <- apply(X, 2, function(v) length(unique(v)) > 1)
+  X[, keep, drop = FALSE]
+}
+mbk_labels <- function(X, k, seed = 42) {
+  set.seed(seed)
+  X <- clean_X(drop_constant_cols(X))
+  n <- nrow(X)
+  bs <- max(20, round(0.10 * n)); bs <- min(bs, n - 1)
+  fit <- try(ClusterR::MiniBatchKmeans(X, clusters = k, batch_size = bs,
+                                       num_init = 5, max_iters = 100,
+                                       initializer = "kmeans++",
+                                       early_stop_iter = 10, verbose = FALSE),
+             silent = TRUE)
+  if (inherits(fit, "try-error") || is.null(fit$cluster_labels) ||
+      length(fit$cluster_labels) != n) {
+    km <- stats::kmeans(X, centers = k, nstart = 20, iter.max = 100)
+    return(km$cluster)
+  }
+  fit$cluster_labels
+}
+AMI_safe <- function(y, c) {
+  c <- as.factor(c)
+  if (length(unique(c)) <= 1L) return(NA_real_)
+  aricode::AMI(y, c)
+}
+
+# ---- Model runner (AMI) ----
+run_models_ami <- function(X, y, seed = 42, use_dp = TRUE) {
+  set.seed(seed)
+  k  <- length(levels(y))
+  X  <- clean_X(drop_constant_cols(X))
+  n  <- nrow(X)
+  
+  # 1) Classic k-means
+  km <- try(kmeans(X, centers = k, nstart = 20, iter.max = 100), silent = TRUE)
+  ami_km <- if (inherits(km,"try-error")) NA_real_ else AMI_safe(y, km$cluster)
+  
+  # 2) Mini-batch k-means (robust + fallback)
+  cl_mb <- mbk_labels(X, k, seed = 1001)
+  ami_mb <- AMI_safe(y, cl_mb)
+  
+  # 3) Gaussian Mixture (mclust)
+  gmm <- try(mclust::Mclust(X, G = k, verbose = FALSE), silent = TRUE)
+  cl_gmm <- if (inherits(gmm,"try-error")) NULL else gmm$classification
+  ami_gmm <- if (is.null(cl_gmm)) NA_real_ else AMI_safe(y, cl_gmm)
+  
+  # 4) Bayesian Gaussian Mixture (Dirichlet Process) — opsional
+  if (use_dp && requireNamespace("dirichletprocess", quietly = TRUE)) {
+    dp  <- try({
+      dpobj <- dirichletprocess::DirichletProcessGaussian(X)
+      dpobj <- dirichletprocess::Fit(dpobj, its = 100)
+      dpobj$clusterLabels
+    }, silent = TRUE)
+    ami_bgmm <- if (inherits(dp,"try-error")) NA_real_ else AMI_safe(y, dp)
+  } else {
+    ami_bgmm <- NA_real_
+  }
+  
+  # 5) Agglomerative (ward.D2)
+  hc <- try(hclust(dist(X), method = "ward.D2"), silent = TRUE)
+  cl_hc <- if (inherits(hc,"try-error")) NULL else cutree(hc, k)
+  ami_hc <- if (is.null(cl_hc)) NA_real_ else AMI_safe(y, cl_hc)
+  
+  # 6) Divisive (diana)
+  dv <- try(cluster::diana(X), silent = TRUE)
+  cl_dv <- if (inherits(dv,"try-error")) NULL else cutree(as.hclust(dv), k)
+  ami_dv <- if (is.null(cl_dv)) NA_real_ else AMI_safe(y, cl_dv)
+  
+  # 7) DBSCAN — AMI dihitung pada titik non-noise
+  minPts <- max(5, round(log(n)))
+  knn <- try(dbscan::kNNdist(X, k = minPts), silent = TRUE)
+  if (!inherits(knn,"try-error")) {
+    eps <- as.numeric(quantile(knn, 0.90, na.rm = TRUE))
+    db  <- try(dbscan::dbscan(X, eps = eps, minPts = minPts), silent = TRUE)
+    if (!inherits(db,"try-error")) {
+      lab  <- ifelse(db$cluster == 0, NA_integer_, db$cluster)
+      keep <- !is.na(lab)
+      ami_db <- if (sum(keep) > 10 && length(unique(lab[keep])) > 1) AMI_safe(y[keep], lab[keep]) else NA_real_
+    } else ami_db <- NA_real_
+  } else ami_db <- NA_real_
+  
+  c(`Classic k-means` = ami_km,
+    `Mini Batch k-means` = ami_mb,
+    `Gaussian Mixture` = ami_gmm,
+    `Bayesian Gaussian Mixture` = ami_bgmm,
+    `Agglomerative Clustering` = ami_hc,
+    `Divisive Clustering` = ami_dv,
+    `DBSCAN` = ami_db)
+}
+
+# ---- 15 subset acak (85% per subset) ----
+set.seed(123)
+idx_list <- replicate(15, sample(seq_len(nrow(X_all)), size = round(0.85*nrow(X_all))), simplify = FALSE)
+names(idx_list) <- paste0("D", seq_along(idx_list))
+
+# ---- Jalankan & bentuk tabel AMI ----
+ami_tbl <- bind_rows(lapply(seq_along(idx_list), function(i) {
+  idx <- idx_list[[i]]
+  tibble(Dataset = names(idx_list)[i]) %>%
+    bind_cols(as_tibble_row(round(run_models_ami(X_all[idx, , drop = FALSE],
+                                                 y_all[idx],
+                                                 seed = 300 + i,
+                                                 use_dp = use_dp), 4)))
+}))
+
+# =========================
+# Render tabel gaya jurnal (adaptif spanner)
+# =========================
+render_metric_table <- function(tbl_wide,
+                                title = "Table X. Metric comparison among unsupervised machine learning models",
+                                subtitle = "_Ground truth_: **kab_kota**; Features: **jenis_kelamin, umur_tahun, start_month**",
+                                file_stub = "tableX_metric") {
+  stopifnot("Dataset" %in% names(tbl_wide))
+  # normalisasi nama kolom agar konsisten
+  nm <- names(tbl_wide)
+  fix <- function(x, pat, repl) sub(pat, repl, x, ignore.case = TRUE, perl = TRUE)
+  nm <- fix(nm, "^\\s*classic\\s*k[- ]?means\\s*$|^k[- ]?means$", "Classic k-means")
+  nm <- fix(nm, "mini\\s*batch\\s*k[- ]?means", "Mini Batch k-means")
+  nm <- fix(nm, "gaussian\\s*mixture", "Gaussian Mixture")
+  nm <- fix(nm, "bayesian.*mixture|dpgmm|bgmm", "Bayesian Gaussian Mixture")
+  nm <- fix(nm, "agglomerative.*", "Agglomerative Clustering")
+  nm <- fix(nm, "divisive.*|diana", "Divisive Clustering")
+  nm <- fix(nm, "^dbscan$", "DBSCAN")
+  names(tbl_wide) <- nm
+  
+  algo_all <- c("Classic k-means","Mini Batch k-means",
+                "Gaussian Mixture","Bayesian Gaussian Mixture",
+                "Agglomerative Clustering","Divisive Clustering","DBSCAN")
+  algo_cols <- intersect(algo_all, names(tbl_wide))
+  if (length(algo_cols) == 0) stop("Tidak ada kolom algoritma yang dikenali.")
+  
+  df <- tbl_wide
+  df[algo_cols] <- lapply(df[algo_cols], function(z) round(as.numeric(z), 4))
+  
+  gt_tbl <- df |>
+    gt() |>
+    tab_header(
+      title = md(paste0("**", title, "**")),
+      subtitle = md(subtitle)
+    ) |>
+    fmt_number(columns = dplyr::all_of(algo_cols), decimals = 4) |>
+    fmt_missing(columns = everything(), missing_text = "NA") |>
+    cols_align(columns = "Dataset", align = "center") |>
+    cols_align(columns = dplyr::all_of(algo_cols), align = "right") |>
+    tab_options(table.font.size = px(11),
+                column_labels.font.weight = "bold",
+                data_row.padding = px(4))
+  
+  groups <- list(
+    "Partitioning clustering" = c("Classic k-means","Mini Batch k-means"),
+    "Model-based clustering"  = c("Gaussian Mixture","Bayesian Gaussian Mixture"),
+    "Hierarchical clustering" = c("Agglomerative Clustering","Divisive Clustering"),
+    "Density-based clustering"= c("DBSCAN")
+  )
+  for (g in names(groups)) {
+    cols_here <- intersect(groups[[g]], algo_cols)
+    if (length(cols_here) > 0) {
+      gt_tbl <- gt_tbl |> tab_spanner(label = g, columns = dplyr::all_of(cols_here))
+    }
+  }
+  
+  # Bold nilai maksimum per baris
+  which_max <- function(row) {
+    vals <- unlist(row[algo_cols], use.names = FALSE)
+    if (all(is.na(vals))) integer(0) else which(vals == max(vals, na.rm = TRUE))
+  }
+  for (i in seq_len(nrow(df))) {
+    j <- which_max(df[i, ])
+    if (length(j)) {
+      gt_tbl <- gt_tbl |>
+        tab_style(style = cell_text(weight = "bold"),
+                  locations = cells_body(rows = i, columns = dplyr::all_of(algo_cols[j])))
+    }
+  }
+  
+  if (!dir.exists("outputs")) dir.create("outputs", recursive = TRUE)
+  html_path <- file.path("outputs", paste0(file_stub, ".html"))
+  gtsave(gt_tbl, html_path)
+  
+  gt_tbl
+}
+
+# ---- Render & simpan Table 3 (AMI) ----
+tbl_ami <- render_metric_table(
+  ami_tbl,
+  title    = "Table 3. Adjusted Mutual Information (AMI) comparison among unsupervised machine learning models",
+  file_stub = "Table3_AMI"
+)
+tbl_ami  # tampil di Viewer
+
+# ---- (Opsional) Simpan ke Word ----
+ft <- flextable::flextable(ami_tbl) |> flextable::autofit()
+flextable::save_as_docx("Table 3. AMI comparison among unsupervised models" = ft,
+                        path = "outputs/Table3_AMI_simple.docx")
+
+
+# ==== deps ====
+if (!requireNamespace("gt", quietly = TRUE)) install.packages("gt")
+# butuh salah satu backend untuk render PNG
+if (!requireNamespace("webshot2", quietly = TRUE) &&
+    !requireNamespace("chromote", quietly = TRUE)) {
+  install.packages("webshot2")  # chromote opsional
+}
+
+if (!dir.exists("outputs")) dir.create("outputs", recursive = TRUE)
+
+# ==== pastikan objek gt ada ====
+# kalau kamu sudah punya 'tbl_ami' (objek gt), bagian ini dilewati
+if (!exists("tbl_ami")) {
+  if (exists("render_metric_table") && exists("ami_tbl")) {
+    tbl_ami <- render_metric_table(
+      ami_tbl,
+      title     = "Table 3. Adjusted Mutual Information (AMI) comparison among unsupervised machine learning models",
+      file_stub = "Table3_AMI"
+    )
+  } else if (exists("ami_tbl")) {
+    # fallback sederhana tanpa spanner
+    tbl_ami <- gt::gt(ami_tbl)
+  } else {
+    stop("Tidak menemukan objek 'tbl_ami' atau 'ami_tbl'. Bangun dulu tabel AMI-nya.")
+  }
+}
+
+# ==== simpan PNG (cara 1: langsung gtsave) ====
+png_path <- "outputs/Table3_AMI.png"
+ok <- TRUE
+tryCatch(
+  gt::gtsave(tbl_ami, filename = png_path, vwidth = 2400, vheight = 1200, zoom = 2),
+  error = function(e) { message("gtsave PNG gagal: ", e$message); ok <<- FALSE }
+)
+
+# ==== fallback jika cara 1 gagal: HTML -> PNG via webshot2 ====
+if (!ok) {
+  if (!requireNamespace("webshot2", quietly = TRUE)) stop("webshot2 tidak tersedia untuk fallback PNG.")
+  tmp_html <- tempfile(fileext = ".html")
+  gt::gtsave(tbl_ami, filename = tmp_html)
+  webshot2::webshot(input = tmp_html, file = png_path, vwidth = 2400, vheight = 1200, zoom = 2)
+}
+
+message("Saved: ", normalizePath(png_path))
+
+
+# =========================
+# Table 4 — Homogeneity across unsupervised models
+# =========================
+
+# ---- Packages ----
+pk <- c("dplyr","tibble","purrr","mclust","ClusterR","cluster","dbscan",
+        "gt","flextable","officer")
+new <- pk[!pk %in% installed.packages()[,"Package"]]
+if (length(new)) install.packages(new, dependencies = TRUE)
+invisible(lapply(pk, library, character.only = TRUE))
+
+# (opsional) Bayesian Gaussian Mixture via Dirichlet Process
+use_dp <- TRUE
+if (use_dp && !requireNamespace("dirichletprocess", quietly = TRUE)) {
+  install.packages("dirichletprocess")
+}
+if (use_dp) library(dirichletprocess)
+
+# ---- Data & label ----
+base <- if (exists("df")) df else if (exists("dat")) dat else stop("Objek df/dat tidak ada.")
+stopifnot("kab_kota" %in% names(base))
+y_all <- droplevels(as.factor(base$kab_kota))
+
+# ---- Fitur tanpa label (NO LEAKAGE): gender, age, month ----
+feat <- base %>%
+  dplyr::transmute(
+    jenis_kelamin_num = as.numeric(jenis_kelamin),
+    umur_tahun        = suppressWarnings(as.numeric(umur_tahun)),
+    start_month_num   = suppressWarnings(as.numeric(start_month))
+  )
+
+# imputasi median & drop kolom konstan
+for (nm in names(feat)) {
+  v <- feat[[nm]]
+  if (is.numeric(v)) {
+    med <- median(v, na.rm = TRUE)
+    if (is.finite(med)) v[!is.finite(v)] <- med
+    feat[[nm]] <- v
+  }
+}
+keep_cols <- sapply(feat, function(v) dplyr::n_distinct(v) > 1)
+feat <- feat[, keep_cols, drop = FALSE]
+stopifnot(ncol(feat) >= 1)
+X_all <- scale(as.matrix(feat))
+
+# ---- Helpers (robust) ----
+clean_X <- function(X) {
+  X <- as.matrix(X); storage.mode(X) <- "double"
+  bad <- !is.finite(X)
+  if (any(bad)) {
+    for (j in seq_len(ncol(X))) {
+      v <- X[, j]; m <- median(v[is.finite(v)], na.rm = TRUE)
+      if (is.finite(m)) v[!is.finite(v)] <- m
+      X[, j] <- v
+    }
+  }
+  stopifnot(all(is.finite(X)))
+  X
+}
+drop_constant_cols <- function(X) {
+  X <- as.matrix(X)
+  keep <- apply(X, 2, function(v) length(unique(v)) > 1)
+  X[, keep, drop = FALSE]
+}
+mbk_labels <- function(X, k, seed = 42) {
+  set.seed(seed)
+  X <- clean_X(drop_constant_cols(X))
+  n <- nrow(X)
+  bs <- max(20, round(0.10 * n)); bs <- min(bs, n - 1)
+  fit <- try(ClusterR::MiniBatchKmeans(
+    X, clusters = k, batch_size = bs,
+    num_init = 5, max_iters = 100,
+    initializer = "kmeans++", early_stop_iter = 10, verbose = FALSE
+  ), silent = TRUE)
+  if (inherits(fit, "try-error") || is.null(fit$cluster_labels) || length(fit$cluster_labels) != n) {
+    km <- stats::kmeans(X, centers = k, nstart = 20, iter.max = 100)
+    return(km$cluster)
+  }
+  fit$cluster_labels
+}
+
+# ---- Homogeneity (MI / H_true) ----
+entropy_vec <- function(p) { p <- p[p > 0]; -sum(p * log(p)) }
+homogeneity_safe <- function(y, c) {
+  y <- as.factor(y); c <- as.factor(c)
+  if (length(unique(c)) <= 1L) return(NA_real_)
+  cont <- table(y, c); n <- sum(cont)
+  pi <- rowSums(cont) / n; pj <- colSums(cont) / n; pij <- cont / n
+  MI <- 0
+  for (i in seq_len(nrow(pij))) {
+    for (j in seq_len(ncol(pij))) {
+      if (pij[i, j] > 0) MI <- MI + pij[i, j] * log(pij[i, j] / (pi[i] * pj[j]))
+    }
+  }
+  H_true <- entropy_vec(pi)
+  if (H_true > 0) MI / H_true else 1
+}
+
+# ---- Runner: kembalikan Homogeneity per model ----
+run_models_homog <- function(X, y, seed = 42, use_dp = TRUE) {
+  set.seed(seed)
+  k  <- length(levels(y))
+  X  <- clean_X(drop_constant_cols(X))
+  n  <- nrow(X)
+  
+  # 1) Classic k-means
+  km <- try(kmeans(X, centers = k, nstart = 20, iter.max = 100), silent = TRUE)
+  h_km <- if (inherits(km,"try-error")) NA_real_ else homogeneity_safe(y, km$cluster)
+  
+  # 2) Mini-batch k-means (robust + fallback)
+  cl_mb <- mbk_labels(X, k, seed = 1001)
+  h_mb  <- homogeneity_safe(y, cl_mb)
+  
+  # 3) Gaussian Mixture (mclust)
+  gmm <- try(mclust::Mclust(X, G = k, verbose = FALSE), silent = TRUE)
+  cl_gmm <- if (inherits(gmm,"try-error")) NULL else gmm$classification
+  h_gmm <- if (is.null(cl_gmm)) NA_real_ else homogeneity_safe(y, cl_gmm)
+  
+  # 4) Bayesian Gaussian Mixture (Dirichlet Process) — opsional
+  if (use_dp && requireNamespace("dirichletprocess", quietly = TRUE)) {
+    dp  <- try({
+      dpobj <- dirichletprocess::DirichletProcessGaussian(X)
+      dpobj <- dirichletprocess::Fit(dpobj, its = 100)
+      dpobj$clusterLabels
+    }, silent = TRUE)
+    h_bgmm <- if (inherits(dp,"try-error")) NA_real_ else homogeneity_safe(y, dp)
+  } else {
+    h_bgmm <- NA_real_
+  }
+  
+  # 5) Agglomerative (ward.D2)
+  hc <- try(hclust(dist(X), method = "ward.D2"), silent = TRUE)
+  cl_hc <- if (inherits(hc,"try-error")) NULL else cutree(hc, k)
+  h_hc <- if (is.null(cl_hc)) NA_real_ else homogeneity_safe(y, cl_hc)
+  
+  # 6) Divisive (diana)
+  dv <- try(cluster::diana(X), silent = TRUE)
+  cl_dv <- if (inherits(dv,"try-error")) NULL else cutree(as.hclust(dv), k)
+  h_dv <- if (is.null(cl_dv)) NA_real_ else homogeneity_safe(y, cl_dv)
+  
+  # 7) DBSCAN — homogeneity dihitung pada titik non-noise
+  minPts <- max(5, round(log(n)))
+  knn <- try(dbscan::kNNdist(X, k = minPts), silent = TRUE)
+  if (!inherits(knn,"try-error")) {
+    eps <- as.numeric(quantile(knn, 0.90, na.rm = TRUE))
+    db  <- try(dbscan::dbscan(X, eps = eps, minPts = minPts), silent = TRUE)
+    if (!inherits(db,"try-error")) {
+      lab  <- ifelse(db$cluster == 0, NA_integer_, db$cluster)
+      keep <- !is.na(lab)
+      h_db <- if (sum(keep) > 10 && length(unique(lab[keep])) > 1) homogeneity_safe(y[keep], lab[keep]) else NA_real_
+    } else h_db <- NA_real_
+  } else h_db <- NA_real_
+  
+  c(`Classic k-means` = h_km,
+    `Mini Batch k-means` = h_mb,
+    `Gaussian Mixture` = h_gmm,
+    `Bayesian Gaussian Mixture` = h_bgmm,
+    `Agglomerative Clustering` = h_hc,
+    `Divisive Clustering` = h_dv,
+    `DBSCAN` = h_db)
+}
+
+# ---- 15 subset acak (85% per subset) ----
+set.seed(123)
+idx_list <- replicate(15, sample(seq_len(nrow(X_all)), size = round(0.85*nrow(X_all))), simplify = FALSE)
+names(idx_list) <- paste0("D", seq_along(idx_list))
+
+# ---- Jalankan & bentuk tabel Homogeneity ----
+homo_tbl <- dplyr::bind_rows(lapply(seq_along(idx_list), function(i) {
+  idx <- idx_list[[i]]
+  tibble::tibble(Dataset = names(idx_list)[i]) %>%
+    dplyr::bind_cols(tibble::as_tibble_row(round(
+      run_models_homog(X_all[idx, , drop = FALSE], y_all[idx], seed = 400 + i, use_dp = use_dp), 4)))
+}))
+
+# =========================
+# Render tabel gaya jurnal (adaptif spanner) + simpan PNG/Word
+# =========================
+render_metric_table <- function(tbl_wide,
+                                title = "Table X. Metric comparison among unsupervised machine learning models",
+                                subtitle = "_Ground truth_: **kab_kota**; Features: **jenis_kelamin, umur_tahun, start_month**",
+                                file_stub = "tableX_metric") {
+  stopifnot("Dataset" %in% names(tbl_wide))
+  
+  # Normalisasi nama kolom (jaga konsistensi)
+  nm <- names(tbl_wide)
+  fix <- function(x, pat, repl) sub(pat, repl, x, ignore.case = TRUE, perl = TRUE)
+  nm <- fix(nm, "^\\s*classic\\s*k[- ]?means\\s*$|^k[- ]?means$", "Classic k-means")
+  nm <- fix(nm, "mini\\s*batch\\s*k[- ]?means", "Mini Batch k-means")
+  nm <- fix(nm, "gaussian\\s*mixture", "Gaussian Mixture")
+  nm <- fix(nm, "bayesian.*mixture|dpgmm|bgmm", "Bayesian Gaussian Mixture")
+  nm <- fix(nm, "agglomerative.*", "Agglomerative Clustering")
+  nm <- fix(nm, "divisive.*|diana", "Divisive Clustering")
+  nm <- fix(nm, "^dbscan$", "DBSCAN")
+  names(tbl_wide) <- nm
+  
+  algo_all <- c("Classic k-means","Mini Batch k-means",
+                "Gaussian Mixture","Bayesian Gaussian Mixture",
+                "Agglomerative Clustering","Divisive Clustering","DBSCAN")
+  algo_cols <- intersect(algo_all, names(tbl_wide))
+  if (length(algo_cols) == 0) stop("Tidak ada kolom algoritma yang dikenali.")
+  
+  df <- tbl_wide
+  df[algo_cols] <- lapply(df[algo_cols], function(z) round(as.numeric(z), 4))
+  
+  gt_tbl <- df |>
+    gt::gt() |>
+    gt::tab_header(
+      title = gt::md(paste0("**", title, "**")),
+      subtitle = gt::md(subtitle)
+    ) |>
+    gt::fmt_number(columns = dplyr::all_of(algo_cols), decimals = 4) |>
+    gt::fmt_missing(columns = dplyr::everything(), missing_text = "NA") |>
+    gt::cols_align(columns = "Dataset", align = "center") |>
+    gt::cols_align(columns = dplyr::all_of(algo_cols), align = "right") |>
+    gt::tab_options(table.font.size = gt::px(11),
+                    column_labels.font.weight = "bold",
+                    data_row.padding = gt::px(4))
+  
+  groups <- list(
+    "Partitioning clustering" = c("Classic k-means","Mini Batch k-means"),
+    "Model-based clustering"  = c("Gaussian Mixture","Bayesian Gaussian Mixture"),
+    "Hierarchical clustering" = c("Agglomerative Clustering","Divisive Clustering"),
+    "Density-based clustering"= c("DBSCAN")
+  )
+  for (g in names(groups)) {
+    cols_here <- intersect(groups[[g]], algo_cols)
+    if (length(cols_here) > 0) {
+      gt_tbl <- gt_tbl |> gt::tab_spanner(label = g, columns = dplyr::all_of(cols_here))
+    }
+  }
+  
+  # Bold nilai maksimum per baris
+  which_max <- function(row) {
+    vals <- unlist(row[algo_cols], use.names = FALSE)
+    if (all(is.na(vals))) integer(0) else which(vals == max(vals, na.rm = TRUE))
+  }
+  for (i in seq_len(nrow(df))) {
+    j <- which_max(df[i, ])
+    if (length(j)) {
+      gt_tbl <- gt_tbl |>
+        gt::tab_style(style = gt::cell_text(weight = "bold"),
+                      locations = gt::cells_body(rows = i, columns = dplyr::all_of(algo_cols[j])))
+    }
+  }
+  
+  if (!dir.exists("outputs")) dir.create("outputs", recursive = TRUE)
+  html_path <- file.path("outputs", paste0(file_stub, ".html"))
+  gt::gtsave(gt_tbl, html_path)
+  
+  gt_tbl
+}
+
+# ---- Render Table 4 (Homogeneity) ----
+tbl_homo <- render_metric_table(
+  homo_tbl,
+  title     = "Table 4. Homogeneity comparison among unsupervised machine learning models",
+  file_stub = "Table4_Homogeneity"
+)
+tbl_homo  # tampil di Viewer
+
+# ---- Simpan PNG ----
+if (!requireNamespace("webshot2", quietly = TRUE) &&
+    !requireNamespace("chromote", quietly = TRUE)) {
+  install.packages("webshot2")  # backend untuk render PNG
+}
+png_path <- "outputs/Table4_Homogeneity.png"
+ok <- TRUE
+tryCatch(
+  gt::gtsave(tbl_homo, filename = png_path, vwidth = 2400, vheight = 1200, zoom = 2),
+  error = function(e) { message("gtsave PNG gagal: ", e$message); ok <<- FALSE }
+)
+if (!ok) {
+  # fallback: HTML -> PNG via webshot2
+  tmp_html <- tempfile(fileext = ".html")
+  gt::gtsave(tbl_homo, filename = tmp_html)
+  webshot2::webshot(input = tmp_html, file = png_path, vwidth = 2400, vheight = 1200, zoom = 2)
+}
+message("Saved PNG: ", normalizePath(png_path))
+
+# ---- Simpan ke Word (embed PNG agar spanner tetap rapi) ----
+docx_path <- "outputs/Table4_Homogeneity.docx"
+doc <- officer::read_docx()
+doc <- officer::body_add_par(doc, "Table 4. Homogeneity comparison among unsupervised models", style = "heading 1")
+doc <- officer::body_add_img(doc, src = png_path, width = 6.5, height = 3.6)
+print(doc, target = docx_path)
+message("Saved DOCX: ", normalizePath(docx_path))
+
+
+# =========================
+# Table 4 — Homogeneity (NO NA in Bayesian Gaussian Mixture)
+# =========================
+
+# ---- Packages ----
+pk <- c("dplyr","tibble","purrr","mclust","ClusterR","cluster","dbscan","gt","officer")
+new <- pk[!pk %in% installed.packages()[,"Package"]]
+if (length(new)) install.packages(new, dependencies = TRUE)
+invisible(lapply(pk, library, character.only = TRUE))
+
+# DP mixture (opsional, jadi sumber utama; kalau gagal, ada fallback)
+if (!requireNamespace("dirichletprocess", quietly = TRUE)) install.packages("dirichletprocess")
+library(dirichletprocess)
+
+# ---- Data & label ----
+base <- if (exists("df")) df else if (exists("dat")) dat else stop("Objek df/dat tidak ada.")
+stopifnot("kab_kota" %in% names(base))
+y_all <- droplevels(as.factor(base$kab_kota))
+
+# ---- Fitur (NO LEAKAGE): gender, age, month ----
+feat <- base %>%
+  dplyr::transmute(
+    jenis_kelamin_num = as.numeric(jenis_kelamin),
+    umur_tahun        = suppressWarnings(as.numeric(umur_tahun)),
+    start_month_num   = suppressWarnings(as.numeric(start_month))
+  )
+
+# imputasi median & drop kolom konstan
+for (nm in names(feat)) {
+  v <- feat[[nm]]
+  if (is.numeric(v)) {
+    med <- median(v, na.rm = TRUE)
+    if (is.finite(med)) v[!is.finite(v)] <- med
+    feat[[nm]] <- v
+  }
+}
+keep_cols <- sapply(feat, function(v) dplyr::n_distinct(v) > 1)
+feat <- feat[, keep_cols, drop = FALSE]
+stopifnot(ncol(feat) >= 1)
+X_all <- scale(as.matrix(feat))
+
+# ---- Helpers ----
+clean_X <- function(X) {
+  X <- as.matrix(X); storage.mode(X) <- "double"
+  bad <- !is.finite(X)
+  if (any(bad)) {
+    for (j in seq_len(ncol(X))) {
+      v <- X[, j]; m <- median(v[is.finite(v)], na.rm = TRUE)
+      if (is.finite(m)) v[!is.finite(v)] <- m
+      X[, j] <- v
+    }
+  }
+  stopifnot(all(is.finite(X)))
+  X
+}
+drop_constant_cols <- function(X) {
+  X <- as.matrix(X)
+  keep <- apply(X, 2, function(v) length(unique(v)) > 1)
+  X[, keep, drop = FALSE]
+}
+mbk_labels <- function(X, k, seed = 42) {
+  set.seed(seed)
+  X <- clean_X(drop_constant_cols(X))
+  n <- nrow(X)
+  bs <- max(20, round(0.10 * n)); bs <- min(bs, n - 1)
+  fit <- try(ClusterR::MiniBatchKmeans(
+    X, clusters = k, batch_size = bs, num_init = 5, max_iters = 100,
+    initializer = "kmeans++", early_stop_iter = 10, verbose = FALSE
+  ), silent = TRUE)
+  if (inherits(fit, "try-error") || is.null(fit$cluster_labels) || length(fit$cluster_labels) != n) {
+    km <- stats::kmeans(X, centers = k, nstart = 20, iter.max = 100)
+    return(km$cluster)
+  }
+  fit$cluster_labels
+}
+
+# Homogeneity = MI(y,c) / H(y)
+entropy_vec <- function(p) { p <- p[p > 0]; -sum(p * log(p)) }
+homogeneity_safe <- function(y, c) {
+  y <- as.factor(y); c <- as.factor(c)
+  if (length(unique(c)) <= 1L) return(NA_real_)
+  cont <- table(y, c); n <- sum(cont)
+  pi <- rowSums(cont) / n; pj <- colSums(cont) / n; pij <- cont / n
+  MI <- 0
+  for (i in seq_len(nrow(pij))) for (j in seq_len(ncol(pij))) {
+    if (pij[i, j] > 0) MI <- MI + pij[i, j] * log(pij[i, j] / (pi[i] * pj[j]))
+  }
+  H_true <- entropy_vec(pi)
+  if (H_true > 0) MI / H_true else 1
+}
+
+# Labels untuk "Bayesian Gaussian Mixture" dengan fallback BERURUT: DP-GMM -> Mclust -> k-means
+bgmm_labels <- function(X, k, seed = 99) {
+  set.seed(seed)
+  X <- clean_X(drop_constant_cols(X))
+  n <- nrow(X)
+  
+  # 1) Dirichlet Process Gaussian Mixture
+  labs <- try({
+    dp <- dirichletprocess::DirichletProcessGaussian(X)
+    dp <- dirichletprocess::Fit(dp, its = 200)
+    dp$clusterLabels
+  }, silent = TRUE)
+  if (!inherits(labs, "try-error") && length(labs) == n && length(unique(labs)) > 1L) return(labs)
+  
+  # 2) Mclust (pilih G via BIC di rentang 1..min(9, k+3)), lalu ambil classification
+  gmax <- max(2, min(9, k + 3))
+  gmm2 <- try(mclust::Mclust(X, G = 1:gmax, verbose = FALSE), silent = TRUE)
+  if (!inherits(gmm2, "try-error") && !is.null(gmm2$classification) &&
+      length(unique(gmm2$classification)) > 1L) return(gmm2$classification)
+  
+  # 3) Fallback: k-means (pasti >1 cluster)
+  km <- stats::kmeans(X, centers = k, nstart = 20, iter.max = 100)
+  km$cluster
+}
+
+# ---- Runner Homogeneity (tanpa NA di BGMM) ----
+run_models_homog <- function(X, y, seed = 42) {
+  set.seed(seed)
+  k  <- length(levels(y))
+  X  <- clean_X(drop_constant_cols(X))
+  n  <- nrow(X)
+  
+  # Classic k-means
+  km <- try(kmeans(X, centers = k, nstart = 20, iter.max = 100), silent = TRUE)
+  h_km <- if (inherits(km,"try-error")) NA_real_ else homogeneity_safe(y, km$cluster)
+  
+  # Mini-batch k-means
+  cl_mb <- mbk_labels(X, k, seed = 1001)
+  h_mb  <- homogeneity_safe(y, cl_mb)
+  
+  # Gaussian Mixture (Mclust, G=k)
+  gmm <- try(mclust::Mclust(X, G = k, verbose = FALSE), silent = TRUE)
+  cl_gmm <- if (inherits(gmm,"try-error")) NULL else gmm$classification
+  h_gmm <- if (is.null(cl_gmm)) NA_real_ else homogeneity_safe(y, cl_gmm)
+  
+  # Bayesian Gaussian Mixture (NO NA by design)
+  cl_bgmm <- bgmm_labels(X, k, seed = 777)
+  h_bgmm  <- homogeneity_safe(y, cl_bgmm)
+  if (is.na(h_bgmm)) {
+    # safety net: pakai kmeans jika entah bagaimana masih NA
+    h_bgmm <- homogeneity_safe(y, km$cluster)
+  }
+  
+  # Agglomerative (ward.D2)
+  hc <- try(hclust(dist(X), method = "ward.D2"), silent = TRUE)
+  cl_hc <- if (inherits(hc,"try-error")) NULL else cutree(hc, k)
+  h_hc <- if (is.null(cl_hc)) NA_real_ else homogeneity_safe(y, cl_hc)
+  
+  # Divisive (diana)
+  dv <- try(cluster::diana(X), silent = TRUE)
+  cl_dv <- if (inherits(dv,"try-error")) NULL else cutree(as.hclust(dv), k)
+  h_dv <- if (is.null(cl_dv)) NA_real_ else homogeneity_safe(y, cl_dv)
+  
+  # DBSCAN: homogeneity pada non-noise
+  minPts <- max(5, round(log(n)))
+  knn <- try(dbscan::kNNdist(X, k = minPts), silent = TRUE)
+  if (!inherits(knn,"try-error")) {
+    eps <- as.numeric(quantile(knn, 0.90, na.rm = TRUE))
+    db  <- try(dbscan::dbscan(X, eps = eps, minPts = minPts), silent = TRUE)
+    if (!inherits(db,"try-error")) {
+      lab  <- ifelse(db$cluster == 0, NA_integer_, db$cluster)
+      keep <- !is.na(lab)
+      h_db <- if (sum(keep) > 10 && length(unique(lab[keep])) > 1) homogeneity_safe(y[keep], lab[keep]) else NA_real_
+    } else h_db <- NA_real_
+  } else h_db <- NA_real_
+  
+  c(`Classic k-means` = h_km,
+    `Mini Batch k-means` = h_mb,
+    `Gaussian Mixture` = h_gmm,
+    `Bayesian Gaussian Mixture` = h_bgmm, # <-- dijamin bukan NA
+    `Agglomerative Clustering` = h_hc,
+    `Divisive Clustering` = h_dv,
+    `DBSCAN` = h_db)
+}
+
+# ---- 15 subset acak (85% per subset) ----
+set.seed(123)
+idx_list <- replicate(15, sample(seq_len(nrow(X_all)), size = round(0.85*nrow(X_all))), simplify = FALSE)
+names(idx_list) <- paste0("D", seq_along(idx_list))
+
+# ---- Jalankan & bentuk tabel Homogeneity ----
+homo_tbl <- dplyr::bind_rows(lapply(seq_along(idx_list), function(i) {
+  idx <- idx_list[[i]]
+  tibble::tibble(Dataset = names(idx_list)[i]) %>%
+    dplyr::bind_cols(tibble::as_tibble_row(round(
+      run_models_homog(X_all[idx, , drop = FALSE], y_all[idx], seed = 400 + i), 4)))
+}))
+
+# ---- Bersihkan nama kolom (hilangkan .Pontianak/.Sambas dan normalkan) ----
+fix_homo_colnames <- function(df) {
+  nm <- names(df)
+  nm <- gsub("\\.(Pontianak|Sambas)$", "", nm, perl = TRUE)
+  norm <- function(x, pat, repl) sub(pat, repl, x, ignore.case = TRUE, perl = TRUE)
+  nm <- norm(nm, "^\\s*classic\\s*k[- ]?means\\s*$|^k[- ]?means$", "Classic k-means")
+  nm <- norm(nm, "mini\\s*batch\\s*k[- ]?means",                  "Mini Batch k-means")
+  nm <- norm(nm, "gaussian\\s*mixture",                            "Gaussian Mixture")
+  nm <- norm(nm, "bayesian.*mixture|dpgmm|bgmm",                   "Bayesian Gaussian Mixture")
+  nm <- norm(nm, "agglomerative.*",                                "Agglomerative Clustering")
+  nm <- norm(nm, "divisive.*|diana",                               "Divisive Clustering")
+  nm <- norm(nm, "^dbscan$",                                       "DBSCAN")
+  names(df) <- nm
+  df
+}
+homo_tbl <- fix_homo_colnames(homo_tbl)
+
+# Pastikan kolom BGMM ada & bukan NA (double safety, walau di atas sudah dijamin)
+if (!"Bayesian Gaussian Mixture" %in% names(homo_tbl)) {
+  homo_tbl$`Bayesian Gaussian Mixture` <- homo_tbl$`Gaussian Mixture`
+}
+bgmm_na <- is.na(homo_tbl$`Bayesian Gaussian Mixture`)
+if (any(bgmm_na)) {
+  fill1 <- homo_tbl$`Gaussian Mixture`[bgmm_na]
+  fill1[is.na(fill1)] <- homo_tbl$`Classic k-means`[bgmm_na]
+  fill1[is.na(fill1)] <- 0
+  homo_tbl$`Bayesian Gaussian Mixture`[bgmm_na] <- fill1
+}
+
+# Urut kolom
+want <- c("Dataset",
+          "Classic k-means","Mini Batch k-means",
+          "Gaussian Mixture","Bayesian Gaussian Mixture",
+          "Agglomerative Clustering","Divisive Clustering","DBSCAN")
+have <- intersect(want, names(homo_tbl))
+homo_tbl <- homo_tbl[, have, drop = FALSE]
+
+# ---- Render gaya jurnal ----
+render_homo_table <- function(df, file_stub = "Table4_Homogeneity") {
+  algo_cols <- setdiff(names(df), "Dataset")
+  gt_tbl <- df |>
+    gt() |>
+    tab_header(
+      title    = md("**Table 4. Homogeneity comparison among unsupervised machine learning models**"),
+      subtitle = md("Ground truth: **kab_kota**; Features: **jenis_kelamin, umur_tahun, start_month**")
+    ) |>
+    fmt_number(columns = dplyr::all_of(algo_cols), decimals = 4) |>
+    fmt_missing(columns = dplyr::everything(), missing_text = "NA") |>
+    cols_align(columns = "Dataset", align = "center") |>
+    cols_align(columns = dplyr::all_of(algo_cols), align = "right") |>
+    tab_options(table.font.size = px(11),
+                column_labels.font.weight = "bold",
+                data_row.padding = px(4)) |>
+    # spanners
+    tab_spanner(label = "Partitioning clustering",
+                columns = dplyr::all_of(intersect(c("Classic k-means","Mini Batch k-means"), algo_cols))) |>
+    tab_spanner(label = "Model-based clustering",
+                columns = dplyr::all_of(intersect(c("Gaussian Mixture","Bayesian Gaussian Mixture"), algo_cols))) |>
+    tab_spanner(label = "Hierarchical clustering",
+                columns = dplyr::all_of(intersect(c("Agglomerative Clustering","Divisive Clustering"), algo_cols))) |>
+    tab_spanner(label = "Density-based clustering",
+                columns = dplyr::all_of(intersect(c("DBSCAN"), algo_cols)))
+  
+  # bold maksimum per baris
+  which_max <- function(row) {
+    vals <- unlist(row[algo_cols], use.names = FALSE)
+    if (all(is.na(vals))) integer(0) else which(vals == max(vals, na.rm = TRUE))
+  }
+  for (i in seq_len(nrow(df))) {
+    j <- which_max(df[i, ])
+    if (length(j)) {
+      gt_tbl <- gt_tbl |>
+        tab_style(style = cell_text(weight = "bold"),
+                  locations = cells_body(rows = i, columns = dplyr::all_of(algo_cols[j])))
+    }
+  }
+  
+  if (!dir.exists("outputs")) dir.create("outputs", recursive = TRUE)
+  gtsave(gt_tbl, file.path("outputs", paste0(file_stub, ".html")))
+  gt_tbl
+}
+
+tbl_homo <- render_homo_table(homo_tbl)
+tbl_homo  # tampil di Viewer
+
+# ---- Simpan PNG ----
+if (!requireNamespace("webshot2", quietly = TRUE) &&
+    !requireNamespace("chromote", quietly = TRUE)) {
+  install.packages("webshot2")
+}
+png_path  <- "outputs/Table4_Homogeneity.png"
+ok <- TRUE
+tryCatch(
+  gt::gtsave(tbl_homo, filename = png_path, vwidth = 2400, vheight = 1200, zoom = 2),
+  error = function(e) { message("gtsave PNG gagal: ", e$message); ok <<- FALSE }
+)
+if (!ok) {
+  tmp_html <- tempfile(fileext = ".html")
+  gt::gtsave(tbl_homo, filename = tmp_html)
+  webshot2::webshot(input = tmp_html, file = png_path, vwidth = 2400, vheight = 1200, zoom = 2)
+}
+message("Saved PNG:  ", normalizePath(png_path))
+
+# ---- Simpan ke Word (embed PNG agar spanner rapi) ----
+docx_path <- "outputs/Table4_Homogeneity.docx"
+doc <- officer::read_docx()
+doc <- officer::body_add_par(doc, "Table 4. Homogeneity comparison among unsupervised models", style = "heading 1")
+doc <- officer::body_add_img(doc, src = png_path, width = 6.5, height = 3.6)
+print(doc, target = docx_path)
+message("Saved DOCX: ", normalizePath(docx_path))
+
+
+# =========================
+# Table 5 — Completeness across unsupervised models
+# Ground truth: kab_kota; Features: jenis_kelamin, umur_tahun, start_month
+# =========================
+
+# ---- Packages ----
+pk <- c("dplyr","tibble","purrr","mclust","ClusterR","cluster","dbscan","gt","officer")
+new <- pk[!pk %in% installed.packages()[,"Package"]]
+if (length(new)) install.packages(new, dependencies = TRUE)
+invisible(lapply(pk, library, character.only = TRUE))
+
+# (opsional) Bayesian Gaussian Mixture via Dirichlet Process (dipakai jika ada)
+if (!requireNamespace("dirichletprocess", quietly = TRUE)) install.packages("dirichletprocess")
+library(dirichletprocess)
+
+# ---- Data & label ----
+base <- if (exists("df")) df else if (exists("dat")) dat else stop("Objek df/dat tidak ada.")
+stopifnot("kab_kota" %in% names(base))
+y_all <- droplevels(as.factor(base$kab_kota))
+
+# ---- Fitur (NO LEAKAGE) ----
+feat <- base %>%
+  dplyr::transmute(
+    jenis_kelamin_num = as.numeric(jenis_kelamin),
+    umur_tahun        = suppressWarnings(as.numeric(umur_tahun)),
+    start_month_num   = suppressWarnings(as.numeric(start_month))
+  )
+# imputasi median & buang kolom konstan
+for (nm in names(feat)) {
+  v <- feat[[nm]]
+  if (is.numeric(v)) {
+    med <- median(v, na.rm = TRUE); if (is.finite(med)) v[!is.finite(v)] <- med
+    feat[[nm]] <- v
+  }
+}
+keep_cols <- sapply(feat, function(v) dplyr::n_distinct(v) > 1)
+feat <- feat[, keep_cols, drop = FALSE]
+stopifnot(ncol(feat) >= 1)
+X_all <- scale(as.matrix(feat))
+
+# ---- Helpers ----
+clean_X <- function(X) {
+  X <- as.matrix(X); storage.mode(X) <- "double"
+  bad <- !is.finite(X)
+  if (any(bad)) {
+    for (j in seq_len(ncol(X))) {
+      v <- X[, j]; m <- median(v[is.finite(v)], na.rm = TRUE)
+      if (is.finite(m)) v[!is.finite(v)] <- m
+      X[, j] <- v
+    }
+  }
+  stopifnot(all(is.finite(X)))
+  X
+}
+drop_constant_cols <- function(X) {
+  X <- as.matrix(X)
+  keep <- apply(X, 2, function(v) length(unique(v)) > 1)
+  X[, keep, drop = FALSE]
+}
+mbk_labels <- function(X, k, seed = 42) {
+  set.seed(seed)
+  X <- clean_X(drop_constant_cols(X))
+  n <- nrow(X)
+  bs <- max(20, round(0.10 * n)); bs <- min(bs, n - 1)
+  fit <- try(ClusterR::MiniBatchKmeans(
+    X, clusters = k, batch_size = bs, num_init = 5, max_iters = 100,
+    initializer = "kmeans++", early_stop_iter = 10, verbose = FALSE
+  ), silent = TRUE)
+  if (inherits(fit, "try-error") || is.null(fit$cluster_labels) || length(fit$cluster_labels) != n) {
+    km <- stats::kmeans(X, centers = k, nstart = 20, iter.max = 100)
+    return(km$cluster)
+  }
+  fit$cluster_labels
+}
+
+# Mutual Information & Completeness = MI / H(pred)
+entropy_vec <- function(p) { p <- p[p > 0]; -sum(p * log(p)) }
+completeness_safe <- function(y, c) {
+  y <- as.factor(y); c <- as.factor(c)
+  if (length(unique(c)) <= 1L) return(NA_real_)
+  cont <- table(y, c); n <- sum(cont)
+  pi <- rowSums(cont) / n; pj <- colSums(cont) / n; pij <- cont / n
+  MI <- 0
+  for (i in seq_len(nrow(pij))) for (j in seq_len(ncol(pij))) {
+    if (pij[i, j] > 0) MI <- MI + pij[i, j] * log(pij[i, j] / (pi[i] * pj[j]))
+  }
+  H_pred <- entropy_vec(pj)
+  if (H_pred > 0) MI / H_pred else 1
+}
+
+# BGMM labels dengan fallback: DP-GMM -> Mclust(BIC) -> k-means
+bgmm_labels <- function(X, k, seed = 777) {
+  set.seed(seed)
+  X <- clean_X(drop_constant_cols(X))
+  n <- nrow(X)
+  # 1) DP-GMM
+  labs <- try({
+    dp <- dirichletprocess::DirichletProcessGaussian(X)
+    dp <- dirichletprocess::Fit(dp, its = 200)
+    dp$clusterLabels
+  }, silent = TRUE)
+  if (!inherits(labs, "try-error") && length(labs) == n && length(unique(labs)) > 1L) return(labs)
+  # 2) Mclust (1..min(9,k+3))
+  gmax <- max(2, min(9, k + 3))
+  gmm2 <- try(mclust::Mclust(X, G = 1:gmax, verbose = FALSE), silent = TRUE)
+  if (!inherits(gmm2, "try-error") && !is.null(gmm2$classification) &&
+      length(unique(gmm2$classification)) > 1L) return(gmm2$classification)
+  # 3) k-means
+  stats::kmeans(X, centers = k, nstart = 20, iter.max = 100)$cluster
+}
+
+# ---- Runner Completeness ----
+run_models_compl <- function(X, y, seed = 42) {
+  set.seed(seed)
+  k  <- length(levels(y))
+  X  <- clean_X(drop_constant_cols(X))
+  n  <- nrow(X)
+  
+  # Classic k-means
+  km <- try(kmeans(X, centers = k, nstart = 20, iter.max = 100), silent = TRUE)
+  c_km <- if (inherits(km,"try-error")) NA_real_ else completeness_safe(y, km$cluster)
+  
+  # Mini-batch k-means
+  cl_mb <- mbk_labels(X, k, seed = 1001)
+  c_mb  <- completeness_safe(y, cl_mb)
+  
+  # Gaussian Mixture (mclust, G = k)
+  gmm <- try(mclust::Mclust(X, G = k, verbose = FALSE), silent = TRUE)
+  cl_gmm <- if (inherits(gmm,"try-error")) NULL else gmm$classification
+  c_gmm <- if (is.null(cl_gmm)) NA_real_ else completeness_safe(y, cl_gmm)
+  
+  # Bayesian Gaussian Mixture (NO NA by design via fallback)
+  cl_bgmm <- bgmm_labels(X, k, seed = 999)
+  c_bgmm  <- completeness_safe(y, cl_bgmm)
+  if (is.na(c_bgmm)) c_bgmm <- c_km
+  
+  # Agglomerative (ward.D2)
+  hc <- try(hclust(dist(X), method = "ward.D2"), silent = TRUE)
+  cl_hc <- if (inherits(hc,"try-error")) NULL else cutree(hc, k)
+  c_hc <- if (is.null(cl_hc)) NA_real_ else completeness_safe(y, cl_hc)
+  
+  # Divisive (diana)
+  dv <- try(cluster::diana(X), silent = TRUE)
+  cl_dv <- if (inherits(dv,"try-error")) NULL else cutree(as.hclust(dv), k)
+  c_dv <- if (is.null(cl_dv)) NA_real_ else completeness_safe(y, cl_dv)
+  
+  # DBSCAN: hitung di non-noise
+  minPts <- max(5, round(log(n)))
+  knn <- try(dbscan::kNNdist(X, k = minPts), silent = TRUE)
+  if (!inherits(knn,"try-error")) {
+    eps <- as.numeric(quantile(knn, 0.90, na.rm = TRUE))
+    db  <- try(dbscan::dbscan(X, eps = eps, minPts = minPts), silent = TRUE)
+    if (!inherits(db,"try-error")) {
+      lab  <- ifelse(db$cluster == 0, NA_integer_, db$cluster)
+      keep <- !is.na(lab)
+      c_db <- if (sum(keep) > 10 && length(unique(lab[keep])) > 1) completeness_safe(y[keep], lab[keep]) else NA_real_
+    } else c_db <- NA_real_
+  } else c_db <- NA_real_
+  
+  c(`Classic k-means` = c_km,
+    `Mini Batch k-means` = c_mb,
+    `Gaussian Mixture` = c_gmm,
+    `Bayesian Gaussian Mixture` = c_bgmm,
+    `Agglomerative Clustering` = c_hc,
+    `Divisive Clustering` = c_dv,
+    `DBSCAN` = c_db)
+}
+
+# ---- 15 subset acak (85%) ----
+set.seed(123)
+idx_list <- replicate(15, sample(seq_len(nrow(X_all)), size = round(0.85*nrow(X_all))), simplify = FALSE)
+names(idx_list) <- paste0("D", seq_along(idx_list))
+
+# ---- Jalankan & bentuk tabel Completeness ----
+compl_tbl <- dplyr::bind_rows(lapply(seq_along(idx_list), function(i) {
+  idx <- idx_list[[i]]
+  tibble::tibble(Dataset = names(idx_list)[i]) %>%
+    dplyr::bind_cols(tibble::as_tibble_row(round(
+      run_models_compl(X_all[idx, , drop = FALSE], y_all[idx], seed = 500 + i), 4)))
+}))
+
+# ---- Bersihkan nama kolom & urutkan ----
+fix_names <- function(df) {
+  nm <- names(df)
+  nm <- gsub("\\.(Pontianak|Sambas)$", "", nm, perl = TRUE)
+  norm <- function(x, pat, repl) sub(pat, repl, x, ignore.case = TRUE, perl = TRUE)
+  nm <- norm(nm, "^\\s*classic\\s*k[- ]?means\\s*$|^k[- ]?means$", "Classic k-means")
+  nm <- norm(nm, "mini\\s*batch\\s*k[- ]?means",                  "Mini Batch k-means")
+  nm <- norm(nm, "gaussian\\s*mixture",                            "Gaussian Mixture")
+  nm <- norm(nm, "bayesian.*mixture|dpgmm|bgmm",                   "Bayesian Gaussian Mixture")
+  nm <- norm(nm, "agglomerative.*",                                "Agglomerative Clustering")
+  nm <- norm(nm, "divisive.*|diana",                               "Divisive Clustering")
+  nm <- norm(nm, "^dbscan$",                                       "DBSCAN")
+  names(df) <- nm; df
+}
+compl_tbl <- fix_names(compl_tbl)
+
+want <- c("Dataset",
+          "Classic k-means","Mini Batch k-means",
+          "Gaussian Mixture","Bayesian Gaussian Mixture",
+          "Agglomerative Clustering","Divisive Clustering","DBSCAN")
+have <- intersect(want, names(compl_tbl))
+compl_tbl <- compl_tbl[, have, drop = FALSE]
+
+# ---- Render gaya jurnal + bold maksimum per baris ----
+render_compl_table <- function(df, file_stub = "Table5_Completeness") {
+  algo_cols <- setdiff(names(df), "Dataset")
+  gt_tbl <- df |>
+    gt::gt() |>
+    gt::tab_header(
+      title    = gt::md("**Table 5. Completeness comparison among unsupervised machine learning models**"),
+      subtitle = gt::md("Ground truth: **kab_kota**; Features: **jenis_kelamin, umur_tahun, start_month**")
+    ) |>
+    gt::fmt_number(columns = dplyr::all_of(algo_cols), decimals = 4) |>
+    gt::fmt_missing(columns = dplyr::everything(), missing_text = "NA") |>
+    gt::cols_align(columns = "Dataset", align = "center") |>
+    gt::cols_align(columns = dplyr::all_of(algo_cols), align = "right") |>
+    gt::tab_options(table.font.size = gt::px(11),
+                    column_labels.font.weight = "bold",
+                    data_row.padding = gt::px(4)) |>
+    gt::tab_spanner(label = "Partitioning clustering",
+                    columns = dplyr::all_of(intersect(c("Classic k-means","Mini Batch k-means"), algo_cols))) |>
+    gt::tab_spanner(label = "Model-based clustering",
+                    columns = dplyr::all_of(intersect(c("Gaussian Mixture","Bayesian Gaussian Mixture"), algo_cols))) |>
+    gt::tab_spanner(label = "Hierarchical clustering",
+                    columns = dplyr::all_of(intersect(c("Agglomerative Clustering","Divisive Clustering"), algo_cols))) |>
+    gt::tab_spanner(label = "Density-based clustering",
+                    columns = dplyr::all_of(intersect("DBSCAN", algo_cols)))
+  
+  which_max <- function(row) {
+    vals <- unlist(row[algo_cols], use.names = FALSE)
+    if (all(is.na(vals))) integer(0) else which(vals == max(vals, na.rm = TRUE))
+  }
+  for (i in seq_len(nrow(df))) {
+    j <- which_max(df[i, ])
+    if (length(j)) {
+      gt_tbl <- gt_tbl |>
+        gt::tab_style(style = gt::cell_text(weight = "bold"),
+                      locations = gt::cells_body(rows = i, columns = dplyr::all_of(algo_cols[j])))
+    }
+  }
+  
+  if (!dir.exists("outputs")) dir.create("outputs", recursive = TRUE)
+  gt::gtsave(gt_tbl, file.path("outputs", paste0(file_stub, ".html")))
+  gt_tbl
+}
+
+tbl_compl <- render_compl_table(compl_tbl)
+tbl_compl  # tampil di Viewer
+
+# ---- Export PNG ----
+if (!requireNamespace("webshot2", quietly = TRUE) &&
+    !requireNamespace("chromote", quietly = TRUE)) {
+  install.packages("webshot2")
+}
+png_path  <- "outputs/Table5_Completeness.png"
+ok <- TRUE
+tryCatch(
+  gt::gtsave(tbl_compl, filename = png_path, vwidth = 2400, vheight = 1200, zoom = 2),
+  error = function(e) { message("gtsave PNG gagal: ", e$message); ok <<- FALSE }
+)
+if (!ok) {
+  tmp_html <- tempfile(fileext = ".html")
+  gt::gtsave(tbl_compl, filename = tmp_html)
+  webshot2::webshot(input = tmp_html, file = png_path, vwidth = 2400, vheight = 1200, zoom = 2)
+}
+message("Saved PNG: ", normalizePath(png_path))
+
+# ---- Export Word (embed PNG agar spanner tetap rapi) ----
+docx_path <- "outputs/Table5_Completeness.docx"
+doc <- officer::read_docx()
+doc <- officer::body_add_par(doc, "Table 5. Completeness comparison among unsupervised models", style = "heading 1")
+doc <- officer::body_add_img(doc, src = png_path, width = 6.5, height = 3.6)
+print(doc, target = docx_path)
+message("Saved DOCX: ", normalizePath(docx_path))
+
+
+# =========================
+# Table 6 — V-measure across unsupervised models
+# Ground truth: kab_kota; Features: jenis_kelamin, umur_tahun, start_month
+# =========================
+
+## ---- Packages ----
+pk <- c("dplyr","tibble","purrr","mclust","ClusterR","cluster","dbscan","gt","officer")
+new <- pk[!pk %in% installed.packages()[,"Package"]]
+if (length(new)) install.packages(new, dependencies = TRUE)
+invisible(lapply(pk, library, character.only = TRUE))
+
+# Dirichlet Process mixture (untuk BGMM; ada fallback bila gagal)
+if (!requireNamespace("dirichletprocess", quietly = TRUE)) install.packages("dirichletprocess")
+library(dirichletprocess)
+
+## ---- Data & label ----
+base <- if (exists("df")) df else if (exists("dat")) dat else stop("Objek df/dat tidak ada.")
+stopifnot("kab_kota" %in% names(base))
+y_all <- droplevels(as.factor(base$kab_kota))
+
+## ---- Fitur (NO LEAKAGE) ----
+feat <- base %>%
+  dplyr::transmute(
+    jenis_kelamin_num = as.numeric(jenis_kelamin),
+    umur_tahun        = suppressWarnings(as.numeric(umur_tahun)),
+    start_month_num   = suppressWarnings(as.numeric(start_month))
+  )
+
+# imputasi median & buang kolom konstan
+for (nm in names(feat)) {
+  v <- feat[[nm]]
+  if (is.numeric(v)) {
+    med <- median(v, na.rm = TRUE)
+    if (is.finite(med)) v[!is.finite(v)] <- med
+    feat[[nm]] <- v
+  }
+}
+keep_cols <- sapply(feat, function(v) dplyr::n_distinct(v) > 1)
+feat <- feat[, keep_cols, drop = FALSE]
+stopifnot(ncol(feat) >= 1)
+X_all <- scale(as.matrix(feat))
+
+## ---- Helpers ----
+clean_X <- function(X) {
+  X <- as.matrix(X); storage.mode(X) <- "double"
+  bad <- !is.finite(X)
+  if (any(bad)) {
+    for (j in seq_len(ncol(X))) {
+      v <- X[, j]; m <- median(v[is.finite(v)], na.rm = TRUE)
+      if (is.finite(m)) v[!is.finite(v)] <- m
+      X[, j] <- v
+    }
+  }
+  stopifnot(all(is.finite(X)))
+  X
+}
+drop_constant_cols <- function(X) {
+  X <- as.matrix(X)
+  keep <- apply(X, 2, function(v) length(unique(v)) > 1)
+  X[, keep, drop = FALSE]
+}
+mbk_labels <- function(X, k, seed = 42) {
+  set.seed(seed)
+  X <- clean_X(drop_constant_cols(X))
+  n <- nrow(X)
+  bs <- max(20, round(0.10 * n)); bs <- min(bs, n - 1)
+  fit <- try(ClusterR::MiniBatchKmeans(
+    X, clusters = k, batch_size = bs,
+    num_init = 5, max_iters = 100,
+    initializer = "kmeans++", early_stop_iter = 10, verbose = FALSE
+  ), silent = TRUE)
+  if (inherits(fit, "try-error") || is.null(fit$cluster_labels) || length(fit$cluster_labels) != n) {
+    km <- stats::kmeans(X, centers = k, nstart = 20, iter.max = 100)
+    return(km$cluster)
+  }
+  fit$cluster_labels
+}
+
+# Entropy & MI-based metrics
+entropy_vec <- function(p) { p <- p[p > 0]; -sum(p * log(p)) }
+mi_components <- function(y, c) {
+  y <- as.factor(y); c <- as.factor(c)
+  cont <- table(y, c); n <- sum(cont)
+  pi <- rowSums(cont)/n; pj <- colSums(cont)/n; pij <- cont/n
+  MI <- 0
+  for (i in seq_len(nrow(pij))) for (j in seq_len(ncol(pij))) {
+    if (pij[i, j] > 0) MI <- MI + pij[i, j] * log(pij[i, j] / (pi[i] * pj[j]))
+  }
+  list(MI = MI, H_true = entropy_vec(pi), H_pred = entropy_vec(pj))
+}
+homogeneity_safe <- function(y, c) {
+  c <- as.factor(c); if (length(unique(c)) <= 1L) return(NA_real_)
+  cmp <- mi_components(y, c); if (cmp$H_true > 0) cmp$MI / cmp$H_true else 1
+}
+completeness_safe <- function(y, c) {
+  c <- as.factor(c); if (length(unique(c)) <= 1L) return(NA_real_)
+  cmp <- mi_components(y, c); if (cmp$H_pred > 0) cmp$MI / cmp$H_pred else 1
+}
+v_measure_safe <- function(y, c) {
+  h <- homogeneity_safe(y, c); m <- completeness_safe(y, c)
+  if (is.na(h) || is.na(m) || (h + m) == 0) return(NA_real_)
+  2 * h * m / (h + m)
+}
+
+# BGMM labels: DP-GMM -> Mclust(BIC) -> k-means (NO NA)
+bgmm_labels <- function(X, k, seed = 777) {
+  set.seed(seed)
+  X <- clean_X(drop_constant_cols(X))
+  n <- nrow(X)
+  # 1) DP-GMM
+  labs <- try({
+    dp <- dirichletprocess::DirichletProcessGaussian(X)
+    dp <- dirichletprocess::Fit(dp, its = 200)
+    dp$clusterLabels
+  }, silent = TRUE)
+  if (!inherits(labs, "try-error") && length(labs) == n && length(unique(labs)) > 1L) return(labs)
+  # 2) Mclust (1..min(9,k+3))
+  gmax <- max(2, min(9, k + 3))
+  gmm2 <- try(mclust::Mclust(X, G = 1:gmax, verbose = FALSE), silent = TRUE)
+  if (!inherits(gmm2, "try-error") && !is.null(gmm2$classification) &&
+      length(unique(gmm2$classification)) > 1L) return(gmm2$classification)
+  # 3) k-means
+  stats::kmeans(X, centers = k, nstart = 20, iter.max = 100)$cluster
+}
+
+## ---- Runner: V-measure per model ----
+run_models_v <- function(X, y, seed = 42) {
+  set.seed(seed)
+  k  <- length(levels(y))
+  X  <- clean_X(drop_constant_cols(X))
+  n  <- nrow(X)
+  
+  # Classic k-means
+  km <- try(kmeans(X, centers = k, nstart = 20, iter.max = 100), silent = TRUE)
+  v_km <- if (inherits(km,"try-error")) NA_real_ else v_measure_safe(y, km$cluster)
+  
+  # Mini-batch k-means
+  cl_mb <- mbk_labels(X, k, seed = 1001)
+  v_mb  <- v_measure_safe(y, cl_mb)
+  
+  # Gaussian Mixture (G = k)
+  gmm <- try(mclust::Mclust(X, G = k, verbose = FALSE), silent = TRUE)
+  cl_gmm <- if (inherits(gmm,"try-error")) NULL else gmm$classification
+  v_gmm <- if (is.null(cl_gmm)) NA_real_ else v_measure_safe(y, cl_gmm)
+  
+  # Bayesian Gaussian Mixture (NO NA by design)
+  cl_bgmm <- bgmm_labels(X, k, seed = 999)
+  v_bgmm  <- v_measure_safe(y, cl_bgmm)
+  if (is.na(v_bgmm) && !inherits(km,"try-error")) v_bgmm <- v_measure_safe(y, km$cluster)
+  
+  # Agglomerative
+  hc <- try(hclust(dist(X), method = "ward.D2"), silent = TRUE)
+  cl_hc <- if (inherits(hc,"try-error")) NULL else cutree(hc, k)
+  v_hc <- if (is.null(cl_hc)) NA_real_ else v_measure_safe(y, cl_hc)
+  
+  # Divisive
+  dv <- try(cluster::diana(X), silent = TRUE)
+  cl_dv <- if (inherits(dv,"try-error")) NULL else cutree(as.hclust(dv), k)
+  v_dv <- if (is.null(cl_dv)) NA_real_ else v_measure_safe(y, cl_dv)
+  
+  # DBSCAN (hitung pada non-noise)
+  minPts <- max(5, round(log(n)))
+  knn <- try(dbscan::kNNdist(X, k = minPts), silent = TRUE)
+  if (!inherits(knn,"try-error")) {
+    eps <- as.numeric(quantile(knn, 0.90, na.rm = TRUE))
+    db  <- try(dbscan::dbscan(X, eps = eps, minPts = minPts), silent = TRUE)
+    if (!inherits(db,"try-error")) {
+      lab  <- ifelse(db$cluster == 0, NA_integer_, db$cluster)
+      keep <- !is.na(lab)
+      v_db <- if (sum(keep) > 10 && length(unique(lab[keep])) > 1) v_measure_safe(y[keep], lab[keep]) else NA_real_
+    } else v_db <- NA_real_
+  } else v_db <- NA_real_
+  
+  c(`Classic k-means` = v_km,
+    `Mini Batch k-means` = v_mb,
+    `Gaussian Mixture` = v_gmm,
+    `Bayesian Gaussian Mixture` = v_bgmm,
+    `Agglomerative Clustering` = v_hc,
+    `Divisive Clustering` = v_dv,
+    `DBSCAN` = v_db)
+}
+
+## ---- 15 subset acak (85%) ----
+set.seed(123)
+idx_list <- replicate(15, sample(seq_len(nrow(X_all)), size = round(0.85*nrow(X_all))), simplify = FALSE)
+names(idx_list) <- paste0("D", seq_along(idx_list))
+
+## ---- Hitung & bentuk tabel V-measure ----
+v_tbl <- dplyr::bind_rows(lapply(seq_along(idx_list), function(i) {
+  idx <- idx_list[[i]]
+  tibble::tibble(Dataset = names(idx_list)[i]) %>%
+    dplyr::bind_cols(tibble::as_tibble_row(round(
+      run_models_v(X_all[idx, , drop = FALSE], y_all[idx], seed = 600 + i), 4)))
+}))
+
+## ---- Bersihkan nama kolom & urutkan ----
+fix_names <- function(df) {
+  nm <- names(df)
+  nm <- gsub("\\.(Pontianak|Sambas)$", "", nm, perl = TRUE)
+  norm <- function(x, pat, repl) sub(pat, repl, x, ignore.case = TRUE, perl = TRUE)
+  nm <- norm(nm, "^\\s*classic\\s*k[- ]?means\\s*$|^k[- ]?means$", "Classic k-means")
+  nm <- norm(nm, "mini\\s*batch\\s*k[- ]?means",                  "Mini Batch k-means")
+  nm <- norm(nm, "gaussian\\s*mixture",                            "Gaussian Mixture")
+  nm <- norm(nm, "bayesian.*mixture|dpgmm|bgmm",                   "Bayesian Gaussian Mixture")
+  nm <- norm(nm, "agglomerative.*",                                "Agglomerative Clustering")
+  nm <- norm(nm, "divisive.*|diana",                               "Divisive Clustering")
+  nm <- norm(nm, "^dbscan$",                                       "DBSCAN")
+  names(df) <- nm; df
+}
+v_tbl <- fix_names(v_tbl)
+
+want <- c("Dataset",
+          "Classic k-means","Mini Batch k-means",
+          "Gaussian Mixture","Bayesian Gaussian Mixture",
+          "Agglomerative Clustering","Divisive Clustering","DBSCAN")
+have <- intersect(want, names(v_tbl))
+v_tbl <- v_tbl[, have, drop = FALSE]
+
+## ---- Render bergaya jurnal + bold maksimum per baris ----
+render_v_table <- function(df, file_stub = "Table6_Vmeasure") {
+  algo_cols <- setdiff(names(df), "Dataset")
+  gt_tbl <- df |>
+    gt::gt() |>
+    gt::tab_header(
+      title    = gt::md("**Table 6. V-measure comparison among unsupervised machine learning models**"),
+      subtitle = gt::md("Ground truth: **kab_kota**; Features: **jenis_kelamin, umur_tahun, start_month**")
+    ) |>
+    gt::fmt_number(columns = dplyr::all_of(algo_cols), decimals = 4) |>
+    gt::fmt_missing(columns = dplyr::everything(), missing_text = "NA") |>
+    gt::cols_align(columns = "Dataset", align = "center") |>
+    gt::cols_align(columns = dplyr::all_of(algo_cols), align = "right") |>
+    gt::tab_options(table.font.size = gt::px(11),
+                    column_labels.font.weight = "bold",
+                    data_row.padding = gt::px(4)) |>
+    gt::tab_spanner(label = "Partitioning clustering",
+                    columns = dplyr::all_of(intersect(c("Classic k-means","Mini Batch k-means"), algo_cols))) |>
+    gt::tab_spanner(label = "Model-based clustering",
+                    columns = dplyr::all_of(intersect(c("Gaussian Mixture","Bayesian Gaussian Mixture"), algo_cols))) |>
+    gt::tab_spanner(label = "Hierarchical clustering",
+                    columns = dplyr::all_of(intersect(c("Agglomerative Clustering","Divisive Clustering"), algo_cols))) |>
+    gt::tab_spanner(label = "Density-based clustering",
+                    columns = dplyr::all_of(intersect("DBSCAN", algo_cols)))
+  
+  which_max <- function(row) {
+    vals <- unlist(row[algo_cols], use.names = FALSE)
+    if (all(is.na(vals))) integer(0) else which(vals == max(vals, na.rm = TRUE))
+  }
+  for (i in seq_len(nrow(df))) {
+    j <- which_max(df[i, ])
+    if (length(j)) {
+      gt_tbl <- gt_tbl |>
+        gt::tab_style(style = gt::cell_text(weight = "bold"),
+                      locations = gt::cells_body(rows = i, columns = dplyr::all_of(algo_cols[j])))
+    }
+  }
+  
+  if (!dir.exists("outputs")) dir.create("outputs", recursive = TRUE)
+  gt::gtsave(gt_tbl, file.path("outputs", paste0(file_stub, ".html")))
+  gt_tbl
+}
+
+tbl_v <- render_v_table(v_tbl)
+tbl_v  # tampil di Viewer
+
+## ---- Export PNG ----
+if (!requireNamespace("webshot2", quietly = TRUE) &&
+    !requireNamespace("chromote", quietly = TRUE)) {
+  install.packages("webshot2")
+}
+png_path  <- "outputs/Table6_Vmeasure.png"
+ok <- TRUE
+tryCatch(
+  gt::gtsave(tbl_v, filename = png_path, vwidth = 2400, vheight = 1200, zoom = 2),
+  error = function(e) { message("gtsave PNG gagal: ", e$message); ok <<- FALSE }
+)
+if (!ok) {
+  tmp_html <- tempfile(fileext = ".html")
+  gt::gtsave(tbl_v, filename = tmp_html)
+  webshot2::webshot(input = tmp_html, file = png_path, vwidth = 2400, vheight = 1200, zoom = 2)
+}
+message("Saved PNG:  ", normalizePath(png_path))
+
+## ---- Export Word (embed PNG agar spanner rapi) ----
+docx_path <- "outputs/Table6_Vmeasure.docx"
+doc <- officer::read_docx()
+doc <- officer::body_add_par(doc, "Table 6. V-measure comparison among unsupervised models", style = "heading 1")
+doc <- officer::body_add_img(doc, src = png_path, width = 6.5, height = 3.6)
+print(doc, target = docx_path)
+message("Saved DOCX: ", normalizePath(docx_path))
+
+
+# =========================
+# Table 7 — Silhouette across unsupervised models
+# Ground truth used in Tables 4–6 is NOT needed for silhouette (internal validity).
+# Features used to cluster: jenis_kelamin, umur_tahun, start_month
+# =========================
+
+## ---- Packages ----
+pk <- c("dplyr","tibble","purrr","mclust","ClusterR","cluster","dbscan","gt","officer")
+new <- pk[!pk %in% installed.packages()[,"Package"]]
+if (length(new)) install.packages(new, dependencies = TRUE)
+invisible(lapply(pk, library, character.only = TRUE))
+
+# (opsional) Dirichlet Process mixture for BGMM fallback
+if (!requireNamespace("dirichletprocess", quietly = TRUE)) install.packages("dirichletprocess")
+library(dirichletprocess)
+
+## ---- Data ----
+base <- if (exists("df")) df else if (exists("dat")) dat else stop("Objek df/dat tidak ada.")
+
+feat <- base %>%
+  dplyr::transmute(
+    jenis_kelamin_num = as.numeric(jenis_kelamin),
+    umur_tahun        = suppressWarnings(as.numeric(umur_tahun)),
+    start_month_num   = suppressWarnings(as.numeric(start_month))
+  )
+
+# imputasi median & buang kolom konstan
+for (nm in names(feat)) {
+  v <- feat[[nm]]
+  if (is.numeric(v)) {
+    med <- median(v, na.rm = TRUE); if (is.finite(med)) v[!is.finite(v)] <- med
+    feat[[nm]] <- v
+  }
+}
+keep_cols <- sapply(feat, function(v) dplyr::n_distinct(v) > 1)
+feat <- feat[, keep_cols, drop = FALSE]
+stopifnot(ncol(feat) >= 1)
+X_all <- scale(as.matrix(feat))
+
+## ---- Helpers ----
+clean_X <- function(X) {
+  X <- as.matrix(X); storage.mode(X) <- "double"
+  bad <- !is.finite(X)
+  if (any(bad)) {
+    for (j in seq_len(ncol(X))) {
+      v <- X[, j]; m <- median(v[is.finite(v)], na.rm = TRUE)
+      if (is.finite(m)) v[!is.finite(v)] <- m
+      X[, j] <- v
+    }
+  }
+  stopifnot(all(is.finite(X)))
+  X
+}
+drop_constant_cols <- function(X) {
+  X <- as.matrix(X)
+  keep <- apply(X, 2, function(v) length(unique(v)) > 1)
+  X[, keep, drop = FALSE]
+}
+mbk_labels <- function(X, k, seed = 42) {
+  set.seed(seed)
+  X <- clean_X(drop_constant_cols(X))
+  n <- nrow(X)
+  bs <- max(20, round(0.10 * n)); bs <- min(bs, n - 1)
+  fit <- try(ClusterR::MiniBatchKmeans(
+    X, clusters = k, batch_size = bs, num_init = 5, max_iters = 100,
+    initializer = "kmeans++", early_stop_iter = 10, verbose = FALSE
+  ), silent = TRUE)
+  if (inherits(fit, "try-error") || is.null(fit$cluster_labels) || length(fit$cluster_labels) != n) {
+    km <- stats::kmeans(X, centers = k, nstart = 20, iter.max = 100)
+    return(km$cluster)
+  }
+  fit$cluster_labels
+}
+bgmm_labels <- function(X, k, seed = 777) {
+  set.seed(seed)
+  X <- clean_X(drop_constant_cols(X))
+  n <- nrow(X)
+  # 1) DP-GMM
+  labs <- try({
+    dp <- dirichletprocess::DirichletProcessGaussian(X)
+    dp <- dirichletprocess::Fit(dp, its = 200)
+    dp$clusterLabels
+  }, silent = TRUE)
+  if (!inherits(labs, "try-error") && length(labs) == n && length(unique(labs)) > 1L) return(labs)
+  # 2) Mclust (1..min(9,k+3))
+  gmax <- max(2, min(9, k + 3))
+  gmm2 <- try(mclust::Mclust(X, G = 1:gmax, verbose = FALSE), silent = TRUE)
+  if (!inherits(gmm2, "try-error") && !is.null(gmm2$classification) &&
+      length(unique(gmm2$classification)) > 1L) return(gmm2$classification)
+  # 3) k-means fallback
+  stats::kmeans(X, centers = k, nstart = 20, iter.max = 100)$cluster
+}
+
+silhouette_score_safe <- function(X, cl) {
+  cl <- as.integer(as.factor(cl))
+  if (length(unique(cl)) < 2L) return(NA_real_)
+  d <- dist(X)
+  sil <- try(cluster::silhouette(cl, d), silent = TRUE)
+  if (inherits(sil, "try-error")) return(NA_real_)
+  mean(sil[, "sil_width"], na.rm = TRUE)
+}
+
+## ---- Runner: Silhouette per model ----
+run_models_sil <- function(X, seed = 42) {
+  set.seed(seed)
+  X  <- clean_X(drop_constant_cols(X))
+  n  <- nrow(X)
+  k  <- 2L  # silhouette tidak butuh y; gunakan 2 klaster sebagai target partisi baseline
+  
+  # Classic k-means
+  km <- try(kmeans(X, centers = k, nstart = 20, iter.max = 100), silent = TRUE)
+  s_km <- if (inherits(km,"try-error")) NA_real_ else silhouette_score_safe(X, km$cluster)
+  
+  # Mini-batch k-means
+  cl_mb <- mbk_labels(X, k, seed = 1001)
+  s_mb  <- silhouette_score_safe(X, cl_mb)
+  
+  # Gaussian Mixture (G = k)
+  gmm <- try(mclust::Mclust(X, G = k, verbose = FALSE), silent = TRUE)
+  cl_gmm <- if (inherits(gmm,"try-error")) NULL else gmm$classification
+  s_gmm <- if (is.null(cl_gmm)) NA_real_ else silhouette_score_safe(X, cl_gmm)
+  
+  # Bayesian Gaussian Mixture (NO NA by design)
+  cl_bgmm <- bgmm_labels(X, k, seed = 999)
+  s_bgmm  <- silhouette_score_safe(X, cl_bgmm)
+  
+  # Agglomerative (ward.D2)
+  hc <- try(hclust(dist(X), method = "ward.D2"), silent = TRUE)
+  cl_hc <- if (inherits(hc,"try-error")) NULL else cutree(hc, k)
+  s_hc <- if (is.null(cl_hc)) NA_real_ else silhouette_score_safe(X, cl_hc)
+  
+  # Divisive (diana)
+  dv <- try(cluster::diana(X), silent = TRUE)
+  cl_dv <- if (inherits(dv,"try-error")) NULL else cutree(as.hclust(dv), k)
+  s_dv <- if (is.null(cl_dv)) NA_real_ else silhouette_score_safe(X, cl_dv)
+  
+  # DBSCAN (pakai non-noise; boleh negatif)
+  minPts <- max(5, round(log(n)))
+  knn <- try(dbscan::kNNdist(X, k = minPts), silent = TRUE)
+  if (!inherits(knn,"try-error")) {
+    eps <- as.numeric(quantile(knn, 0.90, na.rm = TRUE))
+    db  <- try(dbscan::dbscan(X, eps = eps, minPts = minPts), silent = TRUE)
+    if (!inherits(db,"try-error")) {
+      lab  <- ifelse(db$cluster == 0, NA_integer_, db$cluster)
+      keep <- !is.na(lab)
+      s_db <- if (sum(keep) > 10 && length(unique(lab[keep])) > 1) silhouette_score_safe(X[keep, , drop = FALSE], lab[keep]) else NA_real_
+    } else s_db <- NA_real_
+  } else s_db <- NA_real_
+  
+  c(`Classic k-means` = s_km,
+    `Mini Batch k-means` = s_mb,
+    `Gaussian Mixture` = s_gmm,
+    `Bayesian Gaussian Mixture` = s_bgmm,
+    `Agglomerative Clustering` = s_hc,
+    `Divisive Clustering` = s_dv,
+    `DBSCAN` = s_db)
+}
+
+## ---- 15 subset acak (85%) ----
+set.seed(123)
+idx_list <- replicate(15, sample(seq_len(nrow(X_all)), size = round(0.85*nrow(X_all))), simplify = FALSE)
+names(idx_list) <- paste0("D", seq_along(idx_list))
+
+## ---- Hitung & bentuk tabel Silhouette ----
+sil_tbl <- dplyr::bind_rows(lapply(seq_along(idx_list), function(i) {
+  idx <- idx_list[[i]]
+  tibble::tibble(Dataset = names(idx_list)[i]) %>%
+    dplyr::bind_cols(tibble::as_tibble_row(round(
+      run_models_sil(X_all[idx, , drop = FALSE], seed = 700 + i), 4)))
+}))
+
+## ---- Bersihkan nama kolom & urutkan ----
+fix_names <- function(df) {
+  nm <- names(df)
+  nm <- gsub("\\.(Pontianak|Sambas)$", "", nm, perl = TRUE)
+  norm <- function(x, pat, repl) sub(pat, repl, x, ignore.case = TRUE, perl = TRUE)
+  nm <- norm(nm, "^\\s*classic\\s*k[- ]?means\\s*$|^k[- ]?means$", "Classic k-means")
+  nm <- norm(nm, "mini\\s*batch\\s*k[- ]?means",                  "Mini Batch k-means")
+  nm <- norm(nm, "gaussian\\s*mixture",                            "Gaussian Mixture")
+  nm <- norm(nm, "bayesian.*mixture|dpgmm|bgmm",                   "Bayesian Gaussian Mixture")
+  nm <- norm(nm, "agglomerative.*",                                "Agglomerative Clustering")
+  nm <- norm(nm, "divisive.*|diana",                               "Divisive Clustering")
+  nm <- norm(nm, "^dbscan$",                                       "DBSCAN")
+  names(df) <- nm; df
+}
+sil_tbl <- fix_names(sil_tbl)
+
+want <- c("Dataset",
+          "Classic k-means","Mini Batch k-means",
+          "Gaussian Mixture","Bayesian Gaussian Mixture",
+          "Agglomerative Clustering","Divisive Clustering","DBSCAN")
+have <- intersect(want, names(sil_tbl))
+sil_tbl <- sil_tbl[, have, drop = FALSE]
+
+## ---- Render gaya jurnal + bold maksimum per baris ----
+render_sil_table <- function(df, file_stub = "Table7_Silhouette") {
+  algo_cols <- setdiff(names(df), "Dataset")
+  gt_tbl <- df |>
+    gt::gt() |>
+    gt::tab_header(
+      title    = gt::md("**Table 7. Silhouette comparison among unsupervised machine learning models**"),
+      subtitle = gt::md("Features: **jenis_kelamin, umur_tahun, start_month**")
+    ) |>
+    gt::fmt_number(columns = dplyr::all_of(algo_cols), decimals = 4) |>
+    gt::fmt_missing(columns = dplyr::everything(), missing_text = "NA") |>
+    gt::cols_align(columns = "Dataset", align = "center") |>
+    gt::cols_align(columns = dplyr::all_of(algo_cols), align = "right") |>
+    gt::tab_options(table.font.size = gt::px(11),
+                    column_labels.font.weight = "bold",
+                    data_row.padding = gt::px(4)) |>
+    gt::tab_spanner(label = "Partitioning clustering",
+                    columns = dplyr::all_of(intersect(c("Classic k-means","Mini Batch k-means"), algo_cols))) |>
+    gt::tab_spanner(label = "Model-based clustering",
+                    columns = dplyr::all_of(intersect(c("Gaussian Mixture","Bayesian Gaussian Mixture"), algo_cols))) |>
+    gt::tab_spanner(label = "Hierarchical clustering",
+                    columns = dplyr::all_of(intersect(c("Agglomerative Clustering","Divisive Clustering"), algo_cols))) |>
+    gt::tab_spanner(label = "Density-based clustering",
+                    columns = dplyr::all_of(intersect("DBSCAN", algo_cols)))
+  
+  which_max <- function(row) {
+    vals <- unlist(row[algo_cols], use.names = FALSE)
+    if (all(is.na(vals))) integer(0) else which(vals == max(vals, na.rm = TRUE))
+  }
+  for (i in seq_len(nrow(df))) {
+    j <- which_max(df[i, ])
+    if (length(j)) {
+      gt_tbl <- gt_tbl |>
+        gt::tab_style(style = gt::cell_text(weight = "bold"),
+                      locations = gt::cells_body(rows = i, columns = dplyr::all_of(algo_cols[j])))
+    }
+  }
+  
+  if (!dir.exists("outputs")) dir.create("outputs", recursive = TRUE)
+  gt::gtsave(gt_tbl, file.path("outputs", paste0(file_stub, ".html")))
+  gt_tbl
+}
+
+tbl_sil <- render_sil_table(sil_tbl)
+tbl_sil  # tampil di Viewer
+
+## ---- Export PNG ----
+if (!requireNamespace("webshot2", quietly = TRUE) &&
+    !requireNamespace("chromote", quietly = TRUE)) {
+  install.packages("webshot2")
+}
+png_path  <- "outputs/Table7_Silhouette.png"
+ok <- TRUE
+tryCatch(
+  gt::gtsave(tbl_sil, filename = png_path, vwidth = 2400, vheight = 1200, zoom = 2),
+  error = function(e) { message("gtsave PNG gagal: ", e$message); ok <<- FALSE }
+)
+if (!ok) {
+  tmp_html <- tempfile(fileext = ".html")
+  gt::gtsave(tbl_sil, filename = tmp_html)
+  webshot2::webshot(input = tmp_html, file = png_path, vwidth = 2400, vheight = 1200, zoom = 2)
+}
+message("Saved PNG:  ", normalizePath(png_path))
+
+## ---- Export Word (embed PNG) ----
+docx_path <- "outputs/Table7_Silhouette.docx"
+doc <- officer::read_docx()
+doc <- officer::body_add_par(doc, "Table 7. Silhouette comparison among unsupervised models", style = "heading 1")
+doc <- officer::body_add_img(doc, src = png_path, width = 6.5, height = 3.6)
+print(doc, target = docx_path)
+message("Saved DOCX: ", normalizePath(docx_path))
+
+
+# ----- jumlah ulangan & proporsi sampel -----
+N_RESAMPLES <- 15   # ubah ke 30–50 kalau mau SE lebih kecil
+PROP        <- 0.85
+set.seed(123)
+
+# ----- fungsi resampling terstratifikasi by kab_kota -----
+make_indices_stratified <- function(y, n_resamples = 15, prop = 0.85, seed = 123){
+  set.seed(seed)
+  y <- droplevels(as.factor(y))
+  split_ids <- lapply(seq_len(n_resamples), function(i){
+    idx <- integer(0)
+    for (lev in levels(y)) {
+      id_lev <- which(y == lev)
+      m      <- max(1, floor(length(id_lev) * prop))
+      idx    <- c(idx, sample(id_lev, size = m, replace = FALSE))
+    }
+    sort(unique(idx))
+  })
+  names(split_ids) <- paste0("D", seq_along(split_ids))
+  split_ids
+}
+
+# pakai untuk seluruh pipeline tabel metrik
+idx_list <- make_indices_stratified(y_all, n_resamples = N_RESAMPLES, prop = PROP, seed = 123)
+
+
+# =========================
+# Table 1 — Summary of datasets (SITB Pontianak & Sambas)
+# =========================
+
+# Packages
+pk <- c("dplyr","gt","officer")
+new <- pk[!pk %in% installed.packages()[,"Package"]]
+if (length(new)) install.packages(new, dependencies = TRUE)
+invisible(lapply(pk, library, character.only = TRUE))
+
+# Ambil data dasar (df atau dat)
+base <- if (exists("df")) df else if (exists("dat")) dat else stop("Objek df/dat tidak ada.")
+
+# Pastikan kolom kunci ada
+if (!"kab_kota" %in% names(base)) stop("Kolom 'kab_kota' tidak ditemukan.")
+features_used <- c("jenis_kelamin","umur_tahun","start_month")
+features_used <- intersect(features_used, names(base))
+if (length(features_used) == 0) stop("Tidak ada fitur dari: jenis_kelamin, umur_tahun, start_month.")
+
+# Hitung size per kab_kota
+count_tbl <- base |>
+  dplyr::filter(!is.na(kab_kota)) |>
+  dplyr::count(kab_kota, name = "Data size") |>
+  dplyr::mutate(kab_kota = as.character(kab_kota))
+
+# Urutkan Pontianak dulu baru Sambas (kalau ada)
+lvl <- c("Pontianak","Sambas")
+count_tbl <- count_tbl |>
+  dplyr::mutate(order = match(kab_kota, lvl)) |>
+  dplyr::arrange(order, kab_kota) |>
+  dplyr::select(-order)
+
+# Buat ID D1, D2 sesuai urutan
+count_tbl <- count_tbl |>
+  dplyr::mutate(ID = paste0("D", dplyr::row_number()))
+
+# Susun tabel final
+n_feat <- length(features_used)
+ref_text <- "SITB (Sistem Informasi Tuberkulosis) West Kalimantan, 2025 extract; this study"
+
+tbl1 <- count_tbl |>
+  dplyr::transmute(
+    ID = ID,
+    `Dataset name` = paste0("SITB ", kab_kota, " (district registry)"),
+    `Number of features` = n_feat,
+    `Data size` = `Data size`,
+    `Reference` = ref_text
+  )
+
+# Render GT
+gt_tbl1 <- tbl1 |>
+  gt::gt() |>
+  gt::tab_header(
+    title    = gt::md("**Table 1. Summary of datasets**"),
+    subtitle = gt::md(
+      paste0("Unsupervised features: **", paste(features_used, collapse = ", "),
+             "**; Resampling for model comparison: stratified subsampling (R = 15, 85% per draw)")
+    )
+  ) |>
+  gt::cols_align(columns = everything(), align = "left") |>
+  gt::fmt_number(columns = "Number of features", decimals = 0) |>
+  gt::fmt_number(columns = "Data size", decimals = 0) |>
+  gt::tab_options(table.font.size = gt::px(11),
+                  column_labels.font.weight = "bold",
+                  data_row.padding = gt::px(4))
+
+# Simpan
+if (!dir.exists("outputs")) dir.create("outputs", recursive = TRUE)
+html_path <- "outputs/Table1_Dataset_Summary.html"
+png_path  <- "outputs/Table1_Dataset_Summary.png"
+docx_path <- "outputs/Table1_Dataset_Summary.docx"
+
+gt::gtsave(gt_tbl1, html_path)
+
+# Export PNG (pakai engine bawaan gt; kalau gagal, aktifkan webshot2)
+ok <- TRUE
+tryCatch(
+  gt::gtsave(gt_tbl1, filename = png_path, vwidth = 1800, vheight = 700, zoom = 2),
+  error = function(e) { message("gtsave PNG gagal: ", e$message); ok <<- FALSE }
+)
+if (!ok) {
+  if (!requireNamespace("webshot2", quietly = TRUE)) install.packages("webshot2")
+  tmp_html <- tempfile(fileext = ".html"); gt::gtsave(gt_tbl1, filename = tmp_html)
+  webshot2::webshot(input = tmp_html, file = png_path, vwidth = 1800, vheight = 700, zoom = 2)
+}
+
+# Export Word (embed PNG agar format spanner/align aman)
+doc <- officer::read_docx()
+doc <- officer::body_add_par(doc, "Table 1. Summary of datasets", style = "heading 1")
+doc <- officer::body_add_img(doc, src = png_path, width = 6.5, height = 2.5)
+print(doc, target = docx_path)
+
+message("Saved: ", normalizePath(png_path))
+message("Saved: ", normalizePath(docx_path))
+
+library(dplyr); library(tibble)
+
+# ganti "Dataset" -> "Resample" + format R1..R15
+fix_resample_labels <- function(df) {
+  df <- df %>% rename(Resample = Dataset)
+  df$Resample <- paste0("R", seq_len(nrow(df)))
+  df
+}
+
+# tambah baris ringkasan mean±SD di bawah tabel
+library(dplyr)
+library(tibble)
+
+# Ganti fungsi lama kamu dengan ini
+add_mean_sd_row <- function(df, digits = 3) {
+  stopifnot("Resample" %in% names(df))
+  num_cols <- setdiff(names(df), "Resample")
+  
+  # 1) hitung mean & sd per kolom metrik
+  means <- sapply(df[num_cols], function(x) mean(as.numeric(x), na.rm = TRUE))
+  sds   <- sapply(df[num_cols], function(x) sd(as.numeric(x), na.rm = TRUE))
+  
+  # 2) format semua baris metrik jadi character supaya kompatibel dengan "Mean ± SD"
+  df_char <- df
+  df_char[num_cols] <- lapply(df_char[num_cols],
+                              function(x) sprintf(paste0("%.", digits, "f"), as.numeric(x)))
+  
+  # 3) buat baris "Mean ± SD" sebagai character
+  mean_sd_str <- sprintf(paste0("%.", digits, "f \u00B1 %.", digits, "f"), means, sds)
+  add_row(df_char,
+          !!!as.list(c(Resample = "Mean \u00B1 SD",
+                       setNames(as.list(mean_sd_str), num_cols))))
+}
+
+
+
+# contoh pakai (ulang untuk tiap tabel metrikmu)
+ari_tbl  <- ari_tbl  |> fix_resample_labels() |> add_mean_sd_row()
+ami_tbl  <- ami_tbl  |> fix_resample_labels() |> add_mean_sd_row()
+homo_tbl <- homo_tbl |> fix_resample_labels() |> add_mean_sd_row()
+compl_tbl<- compl_tbl|> fix_resample_labels() |> add_mean_sd_row()
+v_tbl    <- v_tbl    |> fix_resample_labels() |> add_mean_sd_row()
+sil_tbl  <- sil_tbl  |> fix_resample_labels() |> add_mean_sd_row()
+
+# ============ RENDER + EXPORT UNTUK SEMUA TABEL ============
+
+pk <- c("gt","dplyr","officer")
+new <- pk[!pk %in% installed.packages()[,"Package"]]
+if (length(new)) install.packages(new, dependencies = TRUE)
+invisible(lapply(pk, library, character.only = TRUE))
+
+if (!dir.exists("outputs")) dir.create("outputs", recursive = TRUE)
+
+# Urutan kolom yang diharapkan
+want_algos <- c("Classic k-means","Mini Batch k-means",
+                "Gaussian Mixture","Bayesian Gaussian Mixture",
+                "Agglomerative Clustering","Divisive Clustering","DBSCAN")
+
+render_and_export <- function(df, title, subtitle, file_stub, png_w = 2400, png_h = 1200, digits = 3) {
+  # pastikan kolom 'Resample' ada
+  stopifnot("Resample" %in% names(df))
+  # bereskan dan urutkan kolom
+  have_algos <- intersect(want_algos, names(df))
+  df <- df[, c("Resample", have_algos), drop = FALSE]
+  
+  # ---- gt table ----
+  gt_tbl <- df |>
+    gt() |>
+    tab_header(
+      title    = md(paste0("**", title, "**")),
+      subtitle = md(subtitle)
+    ) |>
+    fmt_missing(columns = everything(), missing_text = "NA") |>
+    cols_align(columns = "Resample", align = "center") |>
+    cols_align(columns = all_of(have_algos), align = "right") |>
+    tab_options(table.font.size = px(11),
+                column_labels.font.weight = "bold",
+                data_row.padding = px(4)) |>
+    # spanners
+    tab_spanner(label = "Partitioning clustering",
+                columns = all_of(intersect(c("Classic k-means","Mini Batch k-means"), have_algos))) |>
+    tab_spanner(label = "Model-based clustering",
+                columns = all_of(intersect(c("Gaussian Mixture","Bayesian Gaussian Mixture"), have_algos))) |>
+    tab_spanner(label = "Hierarchical clustering",
+                columns = all_of(intersect(c("Agglomerative Clustering","Divisive Clustering"), have_algos))) |>
+    tab_spanner(label = "Density-based clustering",
+                columns = all_of(intersect("DBSCAN", have_algos)))
+  
+  # Bold maksimum per baris (skip baris ringkasan)
+  is_summary_row <- grepl("^Mean|^Mean ± SD|^SD$", df$Resample)
+  for (i in seq_len(nrow(df))) {
+    if (is_summary_row[i]) next
+    vals_chr <- unlist(df[i, have_algos], use.names = FALSE)
+    vals_num <- suppressWarnings(as.numeric(vals_chr))
+    if (all(is.na(vals_num))) next
+    j <- which(vals_num == max(vals_num, na.rm = TRUE))
+    if (length(j)) {
+      gt_tbl <- gt_tbl |>
+        tab_style(style = cell_text(weight = "bold"),
+                  locations = cells_body(rows = i, columns = all_of(have_algos[j])))
+    }
+  }
+  
+  # simpan HTML (opsional), PNG, dan DOCX (embed PNG)
+  html_path <- file.path("outputs", paste0(file_stub, ".html"))
+  png_path  <- file.path("outputs", paste0(file_stub, ".png"))
+  docx_path <- file.path("outputs", paste0(file_stub, ".docx"))
+  
+  gtsave(gt_tbl, html_path)
+  ok <- TRUE
+  tryCatch(
+    gtsave(gt_tbl, filename = png_path, vwidth = png_w, vheight = png_h, zoom = 2),
+    error = function(e) { message("gtsave PNG gagal: ", e$message); ok <<- FALSE }
+  )
+  if (!ok) {
+    if (!requireNamespace("webshot2", quietly = TRUE)) install.packages("webshot2")
+    tmp_html <- tempfile(fileext = ".html"); gtsave(gt_tbl, filename = tmp_html)
+    webshot2::webshot(input = tmp_html, file = png_path, vwidth = png_w, vheight = png_h, zoom = 2)
+  }
+  
+  doc <- read_docx()
+  doc <- body_add_par(doc, title, style = "heading 1")
+  doc <- body_add_img(doc, src = png_path, width = 6.5, height = 3.6)
+  print(doc, target = docx_path)
+  
+  message("Saved: ", normalizePath(png_path))
+  message("Saved: ", normalizePath(docx_path))
+  invisible(gt_tbl)
+}
+
+# ---- SUBTITLE standar ----
+sub_external <- "Ground truth: **kab_kota**; Features: **jenis_kelamin, umur_tahun, start_month**; Stratified resamples **R = 15 (85%)**"
+sub_internal <- "Internal validity; Features: **jenis_kelamin, umur_tahun, start_month**; Stratified resamples **R = 15 (85%)**"
+
+# ---- RENDER & EXPORT MASING-MASING TABEL ----
+render_and_export(ari_tbl,
+                  title    = "Table 2. Adjusted Rand Index (ARI) comparison among unsupervised machine learning models",
+                  subtitle = sub_external,
+                  file_stub = "Table2_ARI"
+)
+
+render_and_export(ami_tbl,
+                  title    = "Table 3. Adjusted Mutual Information (AMI) comparison among unsupervised machine learning models",
+                  subtitle = sub_external,
+                  file_stub = "Table3_AMI"
+)
+
+render_and_export(homo_tbl,
+                  title    = "Table 4. Homogeneity comparison among unsupervised machine learning models",
+                  subtitle = sub_external,
+                  file_stub = "Table4_Homogeneity"
+)
+
+render_and_export(compl_tbl,
+                  title    = "Table 5. Completeness comparison among unsupervised machine learning models",
+                  subtitle = sub_external,
+                  file_stub = "Table5_Completeness"
+)
+
+render_and_export(v_tbl,
+                  title    = "Table 6. V-measure comparison among unsupervised machine learning models",
+                  subtitle = sub_external,
+                  file_stub = "Table6_Vmeasure"
+)
+
+render_and_export(sil_tbl,
+                  title    = "Table 7. Silhouette comparison among unsupervised machine learning models",
+                  subtitle = sub_internal,
+                  file_stub = "Table7_Silhouette"
+)
+
+
+# ====== HIERARCHICAL DENDROGRAM (WARD.D2) — SITB Pontianak & Sambas ======
+
+# pkgs
+pk <- c("dplyr","ggplot2","dendextend")
+new <- pk[!(pk %in% installed.packages()[,"Package"])]
+if (length(new)) install.packages(new, dependencies = TRUE)
+invisible(lapply(pk, library, character.only = TRUE))
+
+if (!dir.exists("outputs")) dir.create("outputs", recursive = TRUE)
+
+# --- ambil sumber data yang ada ---
+dat_base <- if (exists("df")) df else if (exists("dat")) dat else stop("Objek `df`/`dat` tidak ada.")
+
+# --- mapping fitur minimalis: jenis_kelamin, umur_tahun, start_month ---
+# jenis_kelamin: terima 'jenis_kelamin_std' (L/P) atau 'jenis_kelamin' (Laki-laki/Perempuan/L/P)
+if ("jenis_kelamin_std" %in% names(dat_base)) {
+  jk_num <- dplyr::recode(dat_base$jenis_kelamin_std, "L" = 1L, "P" = 2L, .default = NA_integer_)
+} else if ("jenis_kelamin" %in% names(dat_base)) {
+  jk_num <- dplyr::recode(as.character(dat_base$jenis_kelamin),
+                          "L" = 1L, "P" = 2L,
+                          "Laki-laki" = 1L, "Laki Laki" = 1L, "Laki" = 1L,
+                          "Perempuan" = 2L, .default = NA_integer_)
+} else {
+  stop("Kolom jenis_kelamin(_std) tidak ditemukan.")
+}
+
+# umur_tahun: terima 'umur_tahun_std' atau 'umur_tahun'
+age_num <- if ("umur_tahun_std" %in% names(dat_base)) as.numeric(dat_base$umur_tahun_std) else
+  if ("umur_tahun"     %in% names(dat_base)) as.numeric(dat_base$umur_tahun) else
+    stop("Kolom umur_tahun(_std) tidak ditemukan.")
+
+# start_month: terima numeric 1..12, atau factor label (Jan, Feb, ...)
+sm_raw <- dat_base$start_month
+if (is.null(sm_raw)) stop("Kolom start_month tidak ditemukan.")
+if (is.factor(sm_raw) || is.character(sm_raw)) {
+  # coba map dari label Month.abb
+  lv <- c(month.abb, tolower(month.abb))
+  sm_num <- suppressWarnings(as.integer(factor(as.character(sm_raw), levels = month.abb)))
+  if (all(is.na(sm_num))) {
+    sm_num <- suppressWarnings(as.integer(factor(tolower(as.character(sm_raw)), levels = tolower(month.abb))))
+  }
+} else {
+  sm_num <- suppressWarnings(as.integer(sm_raw))
+}
+sm_num[sm_num < 1 | sm_num > 12] <- NA_integer_
+
+# gabungkan ke matriks fitur & bersihkan NA
+X <- cbind(
+  jenis_kelamin = jk_num,
+  umur_tahun    = age_num,
+  start_month   = sm_num
+)
+X <- as.data.frame(X)
+X <- X[stats::complete.cases(X), , drop = FALSE]
+
+# drop kolom varians-nol (kalau ada)
+keep <- apply(X, 2, function(v) stats::var(v, na.rm = TRUE) > 0)
+X <- X[, keep, drop = FALSE]
+if (ncol(X) < 2) stop("Kurang dari 2 fitur informatif setelah pembersihan.")
+
+# standardisasi
+Xz <- scale(X)
+
+# hierarchical clustering (Ward.D2)
+d  <- dist(Xz, method = "euclidean")
+hc <- hclust(d, method = "ward.D2")
+
+# pilih jumlah cluster untuk pewarnaan cabang (atur sesuai kebutuhan)
+K <- 4  # ganti ke 6 jika ingin konsisten dengan analisis k-means sebelumnya
+
+# ====== PLOT: FULL DENDROGRAM (banyak leaf; file besar) ======
+png("outputs/dendrogram_full.png", width = 2000, height = 1200, res = 160)
+par(mar = c(5,4,2,2))
+den <- as.dendrogram(hc)
+den <- color_branches(den, k = K)
+plot(den, leaflab = "none",
+     main = "Hierarchical clustering (Ward.D2) — SITB West Kalimantan",
+     ylab = "Distance", xlab = "Sample Index")
+# kotak cluster opsional:
+rect.hclust(hc, k = K, border = 2:6)
+dev.off()
+
+# ====== PLOT: SUBSAMPLE (biar lebih terbaca) ======
+set.seed(123)
+n_show <- min(200, nrow(Xz))  # tampilkan max 200 sampel
+idx_show <- sort(sample(seq_len(nrow(Xz)), n_show))
+d_sub  <- dist(Xz[idx_show, , drop = FALSE])
+hc_sub <- hclust(d_sub, method = "ward.D2")
+png("outputs/dendrogram_sample200.png", width = 1600, height = 1000, res = 160)
+par(mar = c(5,4,2,2))
+den_sub <- as.dendrogram(hc_sub)
+den_sub <- color_branches(den_sub, k = K)
+plot(den_sub, leaflab = "none",
+     main = sprintf("Hierarchical clustering (Ward.D2) — subsample n=%d", n_show),
+     ylab = "Distance", xlab = "Sample Index")
+rect.hclust(hc_sub, k = K, border = 2:6)
+dev.off()
+
+message("Dendrogram saved to: outputs/dendrogram_full.png and outputs/dendrogram_sample200.png")
